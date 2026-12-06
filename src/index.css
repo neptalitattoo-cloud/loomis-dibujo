@@ -1,0 +1,17 @@
+:root {
+  --bg: #16181d;
+  --panel: #20232a;
+  --panel2: #2a2e37;
+  --text: #f1f2f4;
+  --muted: #a3a9b5;
+  --accent: #ff7a00;
+  --primary: #e5383b;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, 'Segoe UI', Roboto, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+* { box-sizing: border-box; }
+html, body, #root { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; }
+button { font: inherit; color: inherit; }
