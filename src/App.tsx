@@ -1,12 +1,31 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './App.css';
 import { defaultPose, type Pose } from './loomis';
-import { drawGuides } from './render';
+import { drawGuides, drawPortraitStep } from './render';
 import { detectFaces, getLandmarker, type Detection } from './detector';
-import { STEPS } from './steps';
-import { compositeBlob, download, layersZip } from './exporter';
+import {
+  getPortraitGuidance,
+  getYawPitchSummary,
+  PORTRAIT_STEPS,
+  STEPS,
+} from './steps';
+import {
+  compositeBlob,
+  download,
+  layersZip,
+  portraitProcreateZip,
+  portraitStepBlob,
+} from './exporter';
+import {
+  analyzePortraitImage,
+  buildFeatureGeometry,
+  buildPortraitModel,
+  DEFAULT_SILHOUETTE,
+  type PortraitModel,
+  type SilhouetteSettings,
+} from './portrait';
 
-const MAX_SIDE = 2400; // resolución de trabajo (lado mayor)
+const MAX_SIDE = 2048; // resolución de trabajo segura para iPad
 const COLORS = [
   { name: 'Azul', value: '#1f6feb' },
   { name: 'Rojo', value: '#e5383b' },
@@ -16,24 +35,84 @@ const COLORS = [
 const ACCENT = '#ff7a00';
 const DEBUG = new URLSearchParams(location.search).has('debug');
 
-type Mode = 'guia' | 'vista';
+type Tour = 'loomis' | 'retrato';
+type GestureMode = 'guia' | 'vista';
+type PortraitViewMode = 'pasos' | 'desplazar';
+type CropAspect = 'original' | '3:4' | '4:5' | '1:1';
 interface View { x: number; y: number; z: number }
+interface CropConfig { aspect: CropAspect; zoom: number; offsetX: number; offsetY: number }
 
 function clamp(v: number, a: number, b: number) { return Math.max(a, Math.min(b, v)); }
 
+function computeCropRect(srcW: number, srcH: number, cfg: CropConfig) {
+  let targetRatio = srcW / srcH;
+  if (cfg.aspect === '3:4') targetRatio = 3 / 4;
+  else if (cfg.aspect === '4:5') targetRatio = 4 / 5;
+  else if (cfg.aspect === '1:1') targetRatio = 1;
+
+  let baseW = srcW;
+  let baseH = srcH;
+  if (srcW / srcH > targetRatio) {
+    baseW = srcH * targetRatio;
+  } else {
+    baseH = srcW / targetRatio;
+  }
+
+  const w = Math.max(64, Math.round(baseW / cfg.zoom));
+  const h = Math.max(64, Math.round(baseH / cfg.zoom));
+  const maxDx = Math.max(0, srcW - w);
+  const maxDy = Math.max(0, srcH - h);
+  const x = Math.round(clamp((0.5 + cfg.offsetX * 0.5) * maxDx, 0, maxDx));
+  const y = Math.round(clamp((0.5 + cfg.offsetY * 0.5) * maxDy, 0, maxDy));
+  return { x, y, w, h };
+}
+
+function cropCanvas(src: HTMLCanvasElement, cfg: CropConfig): HTMLCanvasElement {
+  const r = computeCropRect(src.width, src.height, cfg);
+  const c = document.createElement('canvas');
+  c.width = r.w;
+  c.height = r.h;
+  c.getContext('2d')!.drawImage(src, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+  return c;
+}
+
 export default function App() {
+  // Recorrido elegido (separado del modo de gestos guia/vista)
+  const [tour, setTour] = useState<Tour>('loomis');
+  const [loomisStep, setLoomisStep] = useState(1);
+  const [portraitStep, setPortraitStep] = useState(1);
+  const [gestureMode, setGestureMode] = useState<GestureMode>('guia');
+
+  // Foto original + encuadre confirmado (mismo encuadre en pantalla, miniaturas y exportaciones)
+  const [sourcePhoto, setSourcePhoto] = useState<HTMLCanvasElement | null>(null);
+  const [sourceUrl, setSourceUrl] = useState<string>('');
+  const [cropConfig, setCropConfig] = useState<CropConfig>({ aspect: 'original', zoom: 1, offsetX: 0, offsetY: 0 });
+  const [cropModalOpen, setCropModalOpen] = useState(false);
+
   const [photo, setPhoto] = useState<HTMLCanvasElement | null>(null);
   const [photoUrl, setPhotoUrl] = useState<string>('');
   const [detections, setDetections] = useState<Detection[]>([]);
   const [faceIdx, setFaceIdx] = useState(0);
   const [pose, setPose] = useState<Pose | null>(null);
-  const [step, setStep] = useState(1);
+  const [basePose, setBasePose] = useState<Pose | null>(null);
+
+  // Ajustes clásicos («Construcción Loomis»)
   const [photoAlpha, setPhotoAlpha] = useState(1);
   const [guideAlpha, setGuideAlpha] = useState(0.9);
   const [color, setColor] = useState(COLORS[0].value);
   const [showHidden, setShowHidden] = useState(true);
   const [showLabels, setShowLabels] = useState(true);
-  const [mode, setMode] = useState<Mode>('guia');
+
+  // Opciones didácticas de «Retrato guiado»
+  const [portraitView, setPortraitView] = useState<PortraitViewMode>('pasos');
+  const [onlyNew, setOnlyNew] = useState(false);
+  const [showConstruction, setShowConstruction] = useState<boolean | null>(null);
+  const [showEraseHints, setShowEraseHints] = useState(false);
+  const [showThirds, setShowThirds] = useState(true);
+  const [comparePhoto, setComparePhoto] = useState(false); // empieza oculta en modo práctica
+  const [compareAlpha, setCompareAlpha] = useState(0.45);
+  const [silhouette, setSilhouette] = useState<SilhouetteSettings>(DEFAULT_SILHOUETTE);
+
   const [view, setView] = useState<View>({ x: 0, y: 0, z: 1 });
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
@@ -43,18 +122,30 @@ export default function App() {
   const guideRef = useRef<HTMLCanvasElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const thumbRefs = useRef<(HTMLCanvasElement | null)[]>([]);
+  const scrollCanvasRefs = useRef<(HTMLCanvasElement | null)[]>([]);
+  const scrollCardRefs = useRef<(HTMLElement | null)[]>([]);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
 
-  // Ocultar el mensaje de estado tras unos segundos
+  const step = tour === 'loomis' ? loomisStep : portraitStep;
+  const setStep = useCallback(
+    (next: number | ((prev: number) => number)) => {
+      if (tour === 'loomis') setLoomisStep(next);
+      else setPortraitStep(next);
+    },
+    [tour]
+  );
+
+  // Ocultar mensaje de estado tras unos segundos
   useEffect(() => {
     if (!status || busy) return;
-    const t = setTimeout(() => setStatus(''), 6000);
+    const t = setTimeout(() => setStatus(''), 6500);
     return () => clearTimeout(t);
   }, [status, busy]);
 
-  // Precargar el modelo en segundo plano
+  // Precargar el modelo MediaPipe en segundo plano
   useEffect(() => { getLandmarker().catch(() => {}); }, []);
 
-  // Evitar el zoom de página de Safari con gestos
+  // Evitar zoom de página de Safari con gestos
   useEffect(() => {
     const prevent = (e: Event) => e.preventDefault();
     document.addEventListener('gesturestart', prevent);
@@ -69,62 +160,124 @@ export default function App() {
     const st = stageRef.current;
     if (!st || !c) return;
     const r = st.getBoundingClientRect();
-    const z = Math.min(r.width / c.width, r.height / c.height) * 0.96;
+    if (r.width < 10 || r.height < 10) return;
+    const z = Math.min(r.width / c.width, r.height / c.height) * 0.94;
     setView({ z, x: (r.width - c.width * z) / 2, y: (r.height - c.height * z) / 2 });
   }, [photo]);
 
-  // Reencuadrar cuando cambie el tamaño del escenario (rotar el iPad, aparecer el panel…)
   useEffect(() => {
     const st = stageRef.current;
     if (!st || typeof ResizeObserver === 'undefined') return;
     let last = '';
     const ro = new ResizeObserver((entries) => {
       const r = entries[0].contentRect;
-      const key = `${Math.round(r.width)}x${Math.round(r.height)}`;
+      const key = Math.round(r.width) + 'x' + Math.round(r.height);
       if (key !== last) { last = key; fitView(); }
     });
     ro.observe(st);
     return () => ro.disconnect();
   }, [fitView]);
 
-  // ---------------------------------------------------------------- cargar foto
-  const loadImage = useCallback(async (src: string, revoke = false) => {
+  // Cambiar de recorrido: recuerda el paso de cada uno y protege las guías en Retrato guiado
+  const switchTour = (next: Tour) => {
+    setTour(next);
+    if (next === 'retrato') {
+      setGestureMode('vista'); // permite ampliar/mover sin mover las guías por accidente
+    }
+    requestAnimationFrame(() => fitView());
+  };
+
+  // Procesar un encuadre confirmado (detecta caras y reinicia datos dependientes del sujeto)
+  const applyCroppedCanvas = useCallback(async (cropped: HTMLCanvasElement) => {
+    setBusy(true);
+    setSilhouette(DEFAULT_SILHOUETTE);
+    setComparePhoto(false);
+    setShowConstruction(null);
+    setOnlyNew(false);
+    setLoomisStep(1);
+    setPortraitStep(1);
+
+    setPhoto(cropped);
+    setPhotoUrl(cropped.toDataURL('image/jpeg', 0.92));
+    setStatus('Buscando la cara…');
+
+    await new Promise((r) => setTimeout(r, 30));
+    requestAnimationFrame(() => fitView(cropped));
+
+    let dets: Detection[] = [];
+    try {
+      dets = await detectFaces(cropped);
+    } catch (e) {
+      console.error(e);
+      setStatus('No se pudo cargar el detector de caras. Coloca la guía a mano.');
+    }
+    setDetections(dets);
+    setFaceIdx(0);
+    if (dets.length) {
+      setPose({ ...dets[0].pose });
+      setBasePose({ ...dets[0].pose });
+      setStatus(
+        dets.length > 1
+          ? 'Encontré ' + dets.length + ' caras. Uso la más grande (puedes cambiarla en Ajuste).'
+          : 'Cara encontrada. Ya puedes practicar o ajustar la guía.'
+      );
+    } else {
+      const dp = defaultPose(cropped.width, cropped.height);
+      setPose(dp);
+      setBasePose(null);
+      setStatus('No encontré ninguna cara. Ajusta la esfera y el giro a mano en «Ajuste».');
+    }
+    setBusy(false);
+  }, [fitView]);
+
+  // Cargar una foto nueva (permite confirmar encuadre antes de empezar)
+  const loadImage = useCallback(async (src: string, revoke = false, targetTour?: Tour, autoConfirm = false) => {
     setBusy(true);
     setStatus('Cargando foto…');
     try {
       const img = new Image();
       img.decoding = 'async';
-      await new Promise<void>((res, rej) => { img.onload = () => res(); img.onerror = () => rej(new Error('No se pudo abrir la imagen')); img.src = src; });
+      await new Promise<void>((res, rej) => {
+        img.onload = () => res();
+        img.onerror = () => rej(new Error('No se pudo abrir la imagen'));
+        img.src = src;
+      });
       const k = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
       const c = document.createElement('canvas');
       c.width = Math.round(img.naturalWidth * k);
       c.height = Math.round(img.naturalHeight * k);
       c.getContext('2d')!.drawImage(img, 0, 0, c.width, c.height);
       if (revoke) URL.revokeObjectURL(src);
-      setPhoto(c);
-      setPhotoUrl(c.toDataURL('image/jpeg', 0.92));
-      setStep(1);
-      setStatus('Buscando la cara…');
-      // esperar a que se pinte antes de calcular
-      await new Promise((r) => setTimeout(r, 30));
-      requestAnimationFrame(() => fitView(c));
-      let dets: Detection[] = [];
-      try { dets = await detectFaces(c); } catch (e) { console.error(e); setStatus('No se pudo cargar el detector de caras. Coloca la guía a mano.'); }
-      setDetections(dets);
-      setFaceIdx(0);
-      if (dets.length) {
-        setPose({ ...dets[0].pose });
-        setStatus(dets.length > 1 ? `Encontré ${dets.length} caras. Uso la más grande (puedes cambiarla en Ajuste).` : 'Cara encontrada. Ajusta la guía si hace falta.');
+
+      const defaultCfg: CropConfig = { aspect: 'original', zoom: 1, offsetX: 0, offsetY: 0 };
+      setSourcePhoto(c);
+      setSourceUrl(c.toDataURL('image/jpeg', 0.9));
+      setCropConfig(defaultCfg);
+      if (targetTour) {
+        setTour(targetTour);
+        if (targetTour === 'retrato') setGestureMode('vista');
+      }
+
+      if (autoConfirm) {
+        setCropModalOpen(false);
+        await applyCroppedCanvas(c);
       } else {
-        setPose(defaultPose(c.width, c.height));
-        setStatus('No encontré ninguna cara. Coloca la guía a mano: arrástrala, pellízcala y usa los deslizadores.');
+        setCropModalOpen(true);
+        setStatus('Confirma el encuadre antes de empezar.');
+        setBusy(false);
       }
     } catch (e) {
       setStatus((e as Error).message);
-    } finally {
       setBusy(false);
     }
-  }, [fitView]);
+  }, [applyCroppedCanvas]);
+
+  const confirmCrop = async () => {
+    if (!sourcePhoto) return;
+    setCropModalOpen(false);
+    const cropped = cropCanvas(sourcePhoto, cropConfig);
+    await applyCroppedCanvas(cropped);
+  };
 
   const onFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
@@ -132,26 +285,105 @@ export default function App() {
     e.target.value = '';
   };
 
-  // ---------------------------------------------------------------- dibujar guías
+  // Modelo único de retrato por referencia (reutiliza análisis en caché al navegar)
+  const rawLandmarks = detections[faceIdx]?.landmarks ?? null;
+
+  const poseBucket = pose
+    ? [Math.round(pose.cx / 4), Math.round(pose.cy / 4), Math.round(pose.scale / 4), Math.round(pose.roll / 3)].join(':')
+    : '';
+
+  const portraitAnalysis = useMemo(() => {
+    if (!photo || !pose) return null;
+    void poseBucket;
+    const feats = buildFeatureGeometry(photo.width, photo.height, pose, basePose, rawLandmarks);
+    return analyzePortraitImage(photo, pose, feats, silhouette);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [photo, faceIdx, poseBucket, basePose, rawLandmarks, silhouette.threshold, silhouette.expand]);
+
+  const portraitModel: PortraitModel | null = useMemo(() => {
+    if (!photo || !pose || !portraitAnalysis) return null;
+    return buildPortraitModel(photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis);
+  }, [photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis]);
+
+  // ---------------------------------------------------------------- dibujar lienzo principal
   const drawOpts = useMemo(() => ({ color, accent: ACCENT, showHidden, showLabels }), [color, showHidden, showLabels]);
+
+  const effectiveShowConstruction = useMemo(() => {
+    if (showConstruction !== null) return showConstruction;
+    const spec = PORTRAIT_STEPS[portraitStep - 1];
+    return !spec.hideGuidesByDefault;
+  }, [showConstruction, portraitStep]);
 
   useEffect(() => {
     const c = guideRef.current;
     if (!c || !photo || !pose) return;
-    c.width = photo.width; c.height = photo.height;
+    c.width = photo.width;
+    c.height = photo.height;
     const ctx = c.getContext('2d')!;
     ctx.clearRect(0, 0, c.width, c.height);
-    drawGuides(ctx, pose, { ...drawOpts, upTo: step, highlight: step < 9 ? step : undefined, baseWidth: 2.2 / view.z, fontPx: 14 / view.z });
-    if (DEBUG && detections[faceIdx]) {
-      ctx.fillStyle = '#00e676';
-      for (const p of detections[faceIdx].landmarks) { ctx.beginPath(); ctx.arc(p.x * c.width, p.y * c.height, 1.6 / view.z, 0, 7); ctx.fill(); }
-      ctx.fillStyle = '#ff1744';
-      for (const i of [9, 2, 152, 33, 263, 10, 234, 454]) { const p = detections[faceIdx].landmarks[i]; ctx.beginPath(); ctx.arc(p.x * c.width, p.y * c.height, 4 / view.z, 0, 7); ctx.fill(); }
-    }
-    (window as unknown as Record<string, unknown>).__loomis = { pose, detections: detections.map((d) => d.pose), step };
-  }, [photo, pose, step, drawOpts, view.z, detections, faceIdx]);
 
-  // miniaturas
+    if (tour === 'loomis') {
+      drawGuides(ctx, pose, {
+        ...drawOpts,
+        upTo: loomisStep,
+        highlight: loomisStep < 9 ? loomisStep : undefined,
+        baseWidth: 2.2 / Math.max(0.2, view.z),
+        fontPx: 14 / Math.max(0.2, view.z),
+      });
+      if (DEBUG && rawLandmarks) {
+        ctx.fillStyle = '#00e676';
+        for (const p of rawLandmarks) {
+          ctx.beginPath();
+          ctx.arc(p.x * c.width, p.y * c.height, 1.6 / Math.max(0.2, view.z), 0, 7);
+          ctx.fill();
+        }
+      }
+    } else if (portraitModel) {
+      drawPortraitStep(ctx, portraitModel, {
+        step: portraitStep,
+        onlyNew,
+        showConstruction: effectiveShowConstruction,
+        showEraseHints,
+        showThirds,
+        transparentBg: comparePhoto,
+      });
+    }
+
+    // Exponer estado de inspección para verificación automatizada
+    (window as unknown as Record<string, unknown>).__loomis = {
+      tour,
+      step,
+      loomisStep,
+      portraitStep,
+      pose,
+      basePose,
+      detections: detections.map((d) => d.pose),
+      hasLandmarks: Boolean(rawLandmarks),
+      features: portraitModel?.features ?? null,
+      hasHair: portraitModel?.analysis.hasHair ?? false,
+      canvasSize: { w: photo.width, h: photo.height },
+    };
+  }, [
+    photo,
+    pose,
+    basePose,
+    tour,
+    step,
+    loomisStep,
+    portraitStep,
+    drawOpts,
+    view.z,
+    detections,
+    rawLandmarks,
+    portraitModel,
+    onlyNew,
+    effectiveShowConstruction,
+    showEraseHints,
+    showThirds,
+    comparePhoto,
+  ]);
+
+  // Miniaturas (usan el mismo encuadre; resolución compacta 120px para ahorrar memoria en iPad)
   useEffect(() => {
     if (!photo || !pose) return;
     const t = setTimeout(() => {
@@ -159,19 +391,106 @@ export default function App() {
         if (!c) return;
         const s = i + 1;
         const k = 120 / Math.max(photo.width, photo.height);
-        c.width = Math.round(photo.width * k); c.height = Math.round(photo.height * k);
+        c.width = Math.round(photo.width * k);
+        c.height = Math.round(photo.height * k);
         const ctx = c.getContext('2d')!;
-        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
-        ctx.globalAlpha = 0.35; ctx.drawImage(photo, 0, 0, c.width, c.height); ctx.globalAlpha = 1;
-        ctx.save(); ctx.scale(k, k);
-        drawGuides(ctx, pose, { color: '#333', accent: ACCENT, showHidden: false, showLabels: false, upTo: s, highlight: s < 9 ? s : undefined, baseWidth: 1.3 / k });
-        ctx.restore();
+        if (tour === 'loomis') {
+          ctx.fillStyle = '#fff';
+          ctx.fillRect(0, 0, c.width, c.height);
+          ctx.globalAlpha = 0.35;
+          ctx.drawImage(photo, 0, 0, c.width, c.height);
+          ctx.globalAlpha = 1;
+          ctx.save();
+          ctx.scale(k, k);
+          drawGuides(ctx, pose, {
+            color: '#333',
+            accent: ACCENT,
+            showHidden: false,
+            showLabels: false,
+            upTo: s,
+            highlight: s < 9 ? s : undefined,
+            baseWidth: 1.3 / k,
+          });
+          ctx.restore();
+        } else if (portraitModel) {
+          ctx.save();
+          ctx.scale(k, k);
+          drawPortraitStep(ctx, portraitModel, {
+            step: s,
+            showThirds,
+            showConstruction: !PORTRAIT_STEPS[s - 1].hideGuidesByDefault,
+            baseWidth: Math.max(1.2 / k, pose.scale * 0.014),
+          });
+          ctx.restore();
+        }
       });
-    }, 120);
+    }, 100);
     return () => clearTimeout(t);
-  }, [photo, pose]);
+  }, [photo, pose, tour, portraitModel, showThirds]);
 
-  // ---------------------------------------------------------------- gestos
+  // Vista continua («Desplazar»): renderiza 9 lienzos compactos (~560px max) sin mantener 9 a resolución completa
+  useEffect(() => {
+    if (tour !== 'retrato' || portraitView !== 'desplazar' || !photo || !portraitModel) return;
+    let cancelled = false;
+    const renderOne = (idx: number) => {
+      if (cancelled || idx >= 9) return;
+      const c = scrollCanvasRefs.current[idx];
+      if (c) {
+        const maxScrollSide = 560;
+        const k = Math.min(1, maxScrollSide / Math.max(photo.width, photo.height));
+        c.width = Math.round(photo.width * k);
+        c.height = Math.round(photo.height * k);
+        const ctx = c.getContext('2d')!;
+        ctx.save();
+        ctx.scale(k, k);
+        drawPortraitStep(ctx, portraitModel, {
+          step: idx + 1,
+          onlyNew,
+          showConstruction: showConstruction ?? !PORTRAIT_STEPS[idx].hideGuidesByDefault,
+          showEraseHints,
+          showThirds,
+          transparentBg: comparePhoto,
+        });
+        ctx.restore();
+      }
+      requestAnimationFrame(() => renderOne(idx + 1));
+    };
+    requestAnimationFrame(() => renderOne(0));
+    return () => { cancelled = true; };
+  }, [tour, portraitView, photo, portraitModel, onlyNew, showConstruction, showEraseHints, showThirds, comparePhoto]);
+
+  // Sincronizar paso activo al desplazarse en modo «Desplazar»
+  useEffect(() => {
+    if (tour !== 'retrato' || portraitView !== 'desplazar') return;
+    const root = scrollContainerRef.current;
+    if (!root || typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver(
+      (entries) => {
+        let bestStep = -1;
+        let bestRatio = 0;
+        for (const e of entries) {
+          if (e.isIntersecting && e.intersectionRatio > bestRatio) {
+            const s = Number((e.target as HTMLElement).dataset.step);
+            if (s >= 1 && s <= 9) { bestRatio = e.intersectionRatio; bestStep = s; }
+          }
+        }
+        if (bestStep > 0) setPortraitStep(bestStep);
+      },
+      { root, threshold: [0.35, 0.6, 0.85] }
+    );
+    scrollCardRefs.current.forEach((el) => { if (el) io.observe(el); });
+    return () => io.disconnect();
+  }, [tour, portraitView, photo]);
+
+  const jumpToStep = (targetStep: number) => {
+    setStep(targetStep);
+    setPanelOpen('paso');
+    if (tour === 'retrato' && portraitView === 'desplazar') {
+      scrollCardRefs.current[targetStep - 1]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  };
+
+  // ---------------------------------------------------------------- gestos (separados del recorrido)
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const lastGesture = useRef<{ mid: [number, number]; dist: number; ang: number } | null>(null);
 
@@ -179,7 +498,11 @@ export default function App() {
     const p = [...pointers.current.values()];
     if (p.length < 2) return null;
     const [a, b] = p;
-    return { mid: [(a.x + b.x) / 2, (a.y + b.y) / 2] as [number, number], dist: Math.hypot(b.x - a.x, b.y - a.y), ang: Math.atan2(b.y - a.y, b.x - a.x) };
+    return {
+      mid: [(a.x + b.x) / 2, (a.y + b.y) / 2] as [number, number],
+      dist: Math.hypot(b.x - a.x, b.y - a.y),
+      ang: Math.atan2(b.y - a.y, b.x - a.x),
+    };
   };
 
   const onPointerDown = (e: React.PointerEvent) => {
@@ -188,14 +511,18 @@ export default function App() {
     pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     lastGesture.current = gestureInfo();
   };
+
   const onPointerMove = (e: React.PointerEvent) => {
     const prev = pointers.current.get(e.pointerId);
     if (!prev || !photo) return;
     const cur = { x: e.clientX, y: e.clientY };
     if (pointers.current.size === 1) {
       const dx = cur.x - prev.x, dy = cur.y - prev.y;
-      if (mode === 'guia') setPose((p) => (p ? { ...p, cx: p.cx + dx / view.z, cy: p.cy + dy / view.z } : p));
-      else setView((v) => ({ ...v, x: v.x + dx, y: v.y + dy }));
+      if (gestureMode === 'guia') {
+        setPose((p) => (p ? { ...p, cx: p.cx + dx / view.z, cy: p.cy + dy / view.z } : p));
+      } else {
+        setView((v) => ({ ...v, x: v.x + dx, y: v.y + dy }));
+      }
       pointers.current.set(e.pointerId, cur);
       return;
     }
@@ -208,13 +535,18 @@ export default function App() {
       if (da > Math.PI) da -= 2 * Math.PI;
       if (da < -Math.PI) da += 2 * Math.PI;
       const dmx = g.mid[0] - l.mid[0], dmy = g.mid[1] - l.mid[1];
-      if (mode === 'guia') {
-        setPose((p) => p ? {
-          ...p,
-          scale: clamp(p.scale * f, 10, Math.max(photo.width, photo.height)),
-          roll: clamp(p.roll - (da * 180) / Math.PI, -90, 90),
-          cx: p.cx + dmx / view.z, cy: p.cy + dmy / view.z,
-        } : p);
+      if (gestureMode === 'guia') {
+        setPose((p) =>
+          p
+            ? {
+                ...p,
+                scale: clamp(p.scale * f, 10, Math.max(photo.width, photo.height)),
+                roll: clamp(p.roll - (da * 180) / Math.PI, -90, 90),
+                cx: p.cx + dmx / view.z,
+                cy: p.cy + dmy / view.z,
+              }
+            : p
+        );
       } else {
         const st = stageRef.current!.getBoundingClientRect();
         const mx = g.mid[0] - st.left, my = g.mid[1] - st.top;
@@ -227,119 +559,294 @@ export default function App() {
     }
     lastGesture.current = g;
   };
+
   const onPointerUp = (e: React.PointerEvent) => {
     pointers.current.delete(e.pointerId);
     lastGesture.current = gestureInfo();
   };
+
   const onWheel = (e: React.WheelEvent) => {
     if (!photo) return;
     const st = stageRef.current!.getBoundingClientRect();
     const mx = e.clientX - st.left, my = e.clientY - st.top;
     const f = Math.exp(-e.deltaY * 0.0015);
-    if (mode === 'guia' && !e.ctrlKey) {
+    if (gestureMode === 'guia' && !e.ctrlKey) {
       setPose((p) => (p ? { ...p, scale: clamp(p.scale * f, 10, Math.max(photo.width, photo.height)) } : p));
     } else {
-      setView((v) => { const z = clamp(v.z * f, 0.05, 20); const k = z / v.z; return { z, x: mx - (mx - v.x) * k, y: my - (my - v.y) * k }; });
+      setView((v) => {
+        const z = clamp(v.z * f, 0.05, 20);
+        const k = z / v.z;
+        return { z, x: mx - (mx - v.x) * k, y: my - (my - v.y) * k };
+      });
     }
   };
 
   // ---------------------------------------------------------------- exportar
-  const style = { color, showHidden: false };
-  const doComposite = async () => {
+  const classicStyle = { color, showHidden: false };
+
+  const doClassicComposite = async () => {
     if (!photo || !pose) return;
     setBusy(true); setStatus('Creando PNG…');
     try {
-      const b = await compositeBlob(photo, pose, step, photoAlpha, guideAlpha, style);
-      download(b, `loomis_paso${step}.png`);
+      const b = await compositeBlob(photo, pose, loomisStep, photoAlpha, guideAlpha, classicStyle);
+      download(b, 'loomis_paso' + loomisStep + '.png');
       setStatus('PNG listo. En el iPad lo encontrarás en Descargas (app Archivos).');
     } finally { setBusy(false); }
   };
-  const doShare = async () => {
+
+  const doClassicShare = async () => {
     if (!photo || !pose) return;
     try {
-      const b = await compositeBlob(photo, pose, step, photoAlpha, guideAlpha, style);
-      const file = new File([b], `loomis_paso${step}.png`, { type: 'image/png' });
+      const b = await compositeBlob(photo, pose, loomisStep, photoAlpha, guideAlpha, classicStyle);
+      const file = new File([b], 'loomis_paso' + loomisStep + '.png', { type: 'image/png' });
       if (navigator.canShare?.({ files: [file] })) await navigator.share({ files: [file], title: 'Construcción Loomis' });
       else { download(b, file.name); setStatus('Tu navegador no permite compartir; lo he descargado.'); }
     } catch (e) { if ((e as Error).name !== 'AbortError') setStatus((e as Error).message); }
   };
-  const doZip = async () => {
+
+  const doClassicZip = async () => {
     if (!photo || !pose) return;
     setBusy(true);
     try {
-      const b = await layersZip(photo, pose, style, (i) => setStatus(`Creando capa ${i} de 9…`));
+      const b = await layersZip(photo, pose, classicStyle, (i) => setStatus('Creando capa ' + i + ' de 9…'));
       download(b, 'loomis_capas_procreate.zip');
-      setStatus('ZIP listo: la foto y 9 capas PNG del mismo tamaño. Ábrelo en Archivos y sigue LEEME.txt.');
+      setStatus('ZIP clásico listo: la foto y 9 capas PNG del mismo tamaño.');
+    } finally { setBusy(false); }
+  };
+
+  const doPortraitPng = async () => {
+    if (!photo || !portraitModel) return;
+    setBusy(true); setStatus('Creando PNG del paso ' + portraitStep + '…');
+    try {
+      const b = await portraitStepBlob(photo, portraitModel, {
+        step: portraitStep,
+        onlyNew,
+        showConstruction: effectiveShowConstruction,
+        showEraseHints,
+        showThirds,
+        comparePhoto,
+        compareAlpha,
+      });
+      download(b, 'retrato_' + PORTRAIT_STEPS[portraitStep - 1].file + '.png');
+      setStatus('PNG del paso ' + portraitStep + ' listo.');
+    } finally { setBusy(false); }
+  };
+
+  const doPortraitZip = async () => {
+    if (!photo || !portraitModel) return;
+    setBusy(true);
+    try {
+      const b = await portraitProcreateZip(
+        photo,
+        portraitModel,
+        { showThirds },
+        (i, total) => setStatus('Preparando capa ' + i + ' de ' + total + '…')
+      );
+      download(b, 'retrato_guiado_procreate.zip');
+      setStatus('ZIP de Retrato guiado listo: referencia, capas auxiliares, capas de dibujo y guía.');
     } finally { setBusy(false); }
   };
 
   const autoFit = () => {
-    if (detections[faceIdx]) setPose({ ...detections[faceIdx].pose });
-    else if (photo) setPose(defaultPose(photo.width, photo.height));
+    if (detections[faceIdx]) {
+      setPose({ ...detections[faceIdx].pose });
+      setBasePose({ ...detections[faceIdx].pose });
+    } else if (photo) {
+      setPose(defaultPose(photo.width, photo.height));
+    }
   };
+
   const nextFace = () => {
     if (detections.length < 2) return;
     const i = (faceIdx + 1) % detections.length;
-    setFaceIdx(i); setPose({ ...detections[i].pose });
+    setSilhouette(DEFAULT_SILHOUETTE);
+    setFaceIdx(i);
+    setPose({ ...detections[i].pose });
+    setBasePose({ ...detections[i].pose });
+    setStatus('Cambiado a cara ' + (i + 1) + ' de ' + detections.length + '.');
   };
 
-  const sp = STEPS[step - 1];
-  const upd = (k: keyof Pose) => (e: React.ChangeEvent<HTMLInputElement>) => {
+  const updPose = (k: keyof Pose) => (e: React.ChangeEvent<HTMLInputElement>) => {
     const v = parseFloat(e.target.value);
     setPose((p) => (p ? { ...p, [k]: v } : p));
   };
+
+  const classicSp = STEPS[loomisStep - 1];
+  const portraitSp = PORTRAIT_STEPS[portraitStep - 1];
+  const portraitGuidance = pose
+    ? getPortraitGuidance(portraitStep, pose, {
+        hasDetection: detections.length > 0,
+        hasHair: portraitModel?.analysis.hasHair ?? true,
+        showThirds,
+      })
+    : null;
+
+  const cropPreviewRect = sourcePhoto ? computeCropRect(sourcePhoto.width, sourcePhoto.height, cropConfig) : null;
 
   return (
     <div className="app">
       <header className="topbar">
         <div className="brand"><span className="logo" aria-hidden>◐</span> Loomis paso a paso</div>
+
         {photo && (
-          <div className="progress">
-            <div className="progress-label">Paso {step} de 9</div>
-            <div className="progress-bar"><div style={{ width: `${(step / 9) * 100}%` }} /></div>
+          <div className="tour-switch" role="tablist" aria-label="Recorrido">
+            <button
+              role="tab"
+              aria-selected={tour === 'loomis'}
+              className={tour === 'loomis' ? 'on' : ''}
+              onClick={() => switchTour('loomis')}
+              data-testid="tour-loomis"
+            >
+              Construcción Loomis
+            </button>
+            <button
+              role="tab"
+              aria-selected={tour === 'retrato'}
+              className={tour === 'retrato' ? 'on' : ''}
+              onClick={() => switchTour('retrato')}
+              data-testid="tour-retrato"
+            >
+              Retrato guiado
+            </button>
           </div>
         )}
+
+        {photo && (
+          <div className="progress">
+            <div className="progress-label" data-testid="step-counter">Paso {step} de 9</div>
+            <div className="progress-bar"><div style={{ width: (step / 9) * 100 + '%' }} /></div>
+          </div>
+        )}
+
         <div className="top-actions">
-          <button className="btn primary" onClick={() => fileRef.current?.click()} disabled={busy}>{photo ? 'Otra foto' : 'Abrir foto'}</button>
+          {sourcePhoto && (
+            <button className="btn ghost-sm" onClick={() => setCropModalOpen(true)} disabled={busy} data-testid="reopen-crop">
+              Encuadre
+            </button>
+          )}
+          <button className="btn primary" onClick={() => fileRef.current?.click()} disabled={busy}>
+            {photo ? 'Otra foto' : 'Abrir foto'}
+          </button>
         </div>
         <input ref={fileRef} type="file" accept="image/*" hidden onChange={onFile} data-testid="file" />
       </header>
 
-      <main className={`main ${photo ? '' : 'empty'}`}>
+      <main className={'main ' + (photo ? '' : 'empty')}>
         <div
-          className={`stage mode-${mode}`}
+          className={'stage mode-' + gestureMode + (tour === 'retrato' ? ' paper-stage' : '')}
           ref={stageRef}
-          onPointerDown={onPointerDown}
-          onPointerMove={onPointerMove}
-          onPointerUp={onPointerUp}
-          onPointerCancel={onPointerUp}
-          onWheel={onWheel}
+          onPointerDown={tour === 'retrato' && portraitView === 'desplazar' ? undefined : onPointerDown}
+          onPointerMove={tour === 'retrato' && portraitView === 'desplazar' ? undefined : onPointerMove}
+          onPointerUp={tour === 'retrato' && portraitView === 'desplazar' ? undefined : onPointerUp}
+          onPointerCancel={tour === 'retrato' && portraitView === 'desplazar' ? undefined : onPointerUp}
+          onWheel={tour === 'retrato' && portraitView === 'desplazar' ? undefined : onWheel}
           data-testid="stage"
         >
           {!photo && (
             <div className="welcome">
               <div className="welcome-art" aria-hidden>
-                <svg viewBox="0 0 120 140" width="140"><circle cx="60" cy="55" r="45" fill="none" stroke="currentColor" strokeWidth="3" /><ellipse cx="92" cy="55" rx="9" ry="31" fill="none" stroke="currentColor" strokeWidth="2.5" /><path d="M15 55 Q60 70 105 55" fill="none" stroke="currentColor" strokeWidth="2.5" /><path d="M60 10 Q52 60 60 132" fill="none" stroke="currentColor" strokeWidth="2.5" /><path d="M33 95 L46 124 L60 132 L74 124 L87 95" fill="none" stroke="currentColor" strokeWidth="2.5" /></svg>
+                <svg viewBox="0 0 120 140" width="132"><circle cx="60" cy="55" r="45" fill="none" stroke="currentColor" strokeWidth="3" /><ellipse cx="92" cy="55" rx="9" ry="31" fill="none" stroke="currentColor" strokeWidth="2.5" /><path d="M15 55 Q60 70 105 55" fill="none" stroke="currentColor" strokeWidth="2.5" /><path d="M60 10 Q52 60 60 132" fill="none" stroke="currentColor" strokeWidth="2.5" /><path d="M33 95 L46 124 L60 132 L74 124 L87 95" fill="none" stroke="currentColor" strokeWidth="2.5" /></svg>
               </div>
               <h1>Dibuja rostros con el método Loomis</h1>
-              <p>Elige una foto: detecto la cara en tu dispositivo (la foto no se sube a ningún sitio), coloco la construcción de Loomis encima y te guío en 9 pasos.</p>
-              <button className="btn primary big" onClick={() => fileRef.current?.click()} disabled={busy}>Crear desde una foto</button>
-              <button className="btn ghost" onClick={() => loadImage(import.meta.env.BASE_URL + 'ejemplo.jpg')} disabled={busy}>Probar con una foto de ejemplo</button>
+              <p>Elige una foto: detecto la cara en tu dispositivo sin subirla a ningún sitio. Practica la estructura en «Construcción Loomis» o sigue un dibujo a lápiz completo en «Retrato guiado».</p>
+              <div className="welcome-actions">
+                <button className="btn primary big" onClick={() => fileRef.current?.click()} disabled={busy}>Crear desde una foto</button>
+                <button className="btn ghost" onClick={() => loadImage(import.meta.env.BASE_URL + 'ejemplo.jpg', false, 'retrato', true)} disabled={busy} data-testid="try-example-retrato">
+                  Probar Retrato guiado (ejemplo)
+                </button>
+                <button className="btn ghost" onClick={() => loadImage(import.meta.env.BASE_URL + 'ejemplo.jpg', false, 'loomis', true)} disabled={busy} data-testid="try-example-loomis">
+                  Probar Construcción Loomis (ejemplo)
+                </button>
+              </div>
             </div>
           )}
-          {photo && (
-            <div className="content" style={{ width: photo.width, height: photo.height, transform: `translate(${view.x}px, ${view.y}px) scale(${view.z})` }}>
-              <img src={photoUrl} alt="" draggable={false} style={{ opacity: photoAlpha }} />
-              <canvas ref={guideRef} style={{ opacity: guideAlpha }} />
+
+          {photo && !(tour === 'retrato' && portraitView === 'desplazar') && (
+            <div
+              className={'content' + (tour === 'retrato' ? ' paper-sheet' : '')}
+              style={{ width: photo.width, height: photo.height, transform: 'translate(' + view.x + 'px, ' + view.y + 'px) scale(' + view.z + ')' }}
+            >
+              {tour === 'loomis' ? (
+                <img src={photoUrl} alt="" draggable={false} style={{ opacity: photoAlpha }} />
+              ) : (
+                comparePhoto && <img src={photoUrl} alt="" draggable={false} style={{ opacity: compareAlpha }} />
+              )}
+              <canvas
+                ref={guideRef}
+                data-testid="main-canvas"
+                style={{ opacity: tour === 'loomis' ? guideAlpha : 1 }}
+              />
             </div>
           )}
+
+          {photo && tour === 'retrato' && portraitView === 'desplazar' && (
+            <div className="scroll-view" ref={scrollContainerRef} data-testid="scroll-view">
+              {PORTRAIT_STEPS.map((ps, idx) => {
+                const g = pose
+                  ? getPortraitGuidance(ps.step, pose, {
+                      hasDetection: detections.length > 0,
+                      hasHair: portraitModel?.analysis.hasHair ?? true,
+                      showThirds,
+                    })
+                  : null;
+                return (
+                  <article
+                    key={ps.step}
+                    ref={(el) => { scrollCardRefs.current[idx] = el; }}
+                    data-step={ps.step}
+                    className={'scroll-card' + (portraitStep === ps.step ? ' active' : '')}
+                    onClick={() => setPortraitStep(ps.step)}
+                  >
+                    <header className="scroll-card-head">
+                      <span className="badge">{ps.step}</span>
+                      <strong>{ps.title}</strong>
+                    </header>
+                    <div className="scroll-canvas-wrap">
+                      {comparePhoto && <img src={photoUrl} alt="" style={{ opacity: compareAlpha }} />}
+                      <canvas ref={(el) => { scrollCanvasRefs.current[idx] = el; }} />
+                    </div>
+                    {g && <p className="scroll-card-desc">{g.action}</p>}
+                  </article>
+                );
+              })}
+            </div>
+          )}
+
           {photo && (
             <div className="mode-toggle" onPointerDown={(e) => e.stopPropagation()}>
-              <button className={mode === 'guia' ? 'on' : ''} onClick={() => setMode('guia')}>Mover guía</button>
-              <button className={mode === 'vista' ? 'on' : ''} onClick={() => setMode('vista')}>Mover foto</button>
-              <button onClick={() => fitView()}>Centrar</button>
+              {tour === 'retrato' && (
+                <>
+                  <button
+                    className={portraitView === 'pasos' ? 'on' : ''}
+                    onClick={() => setPortraitView('pasos')}
+                    data-testid="view-pasos"
+                  >
+                    Pasos
+                  </button>
+                  <button
+                    className={portraitView === 'desplazar' ? 'on' : ''}
+                    onClick={() => setPortraitView('desplazar')}
+                    data-testid="view-desplazar"
+                  >
+                    Desplazar
+                  </button>
+                  {portraitView !== 'desplazar' && <span className="sep" />}
+                </>
+              )}
+              {!(tour === 'retrato' && portraitView === 'desplazar') && (
+                <>
+                  <button className={gestureMode === 'vista' ? 'on' : ''} onClick={() => setGestureMode('vista')} data-testid="gesture-vista">
+                    Zoom / mover
+                  </button>
+                  <button className={gestureMode === 'guia' ? 'on' : ''} onClick={() => setGestureMode('guia')} data-testid="gesture-guia">
+                    Mover guía
+                  </button>
+                  <button onClick={() => fitView()}>Centrar</button>
+                </>
+              )}
             </div>
           )}
+
           {status && <div className="status" data-testid="status">{status}</div>}
         </div>
 
@@ -351,51 +858,195 @@ export default function App() {
               <button className={panelOpen === 'exportar' ? 'on' : ''} onClick={() => setPanelOpen('exportar')}>Exportar</button>
             </nav>
 
-            {panelOpen === 'paso' && (
+            {panelOpen === 'paso' && tour === 'loomis' && (
               <section className="step-card">
-                <h2><span className="badge">{step}</span> {sp.title}</h2>
-                <p>{sp.text}</p>
-                <p className="tip">💡 {sp.tip}</p>
+                <h2><span className="badge">{loomisStep}</span> {classicSp.title}</h2>
+                <p>{classicSp.text}</p>
+                <p className="tip">💡 {classicSp.tip}</p>
                 <div className="nav-buttons">
-                  <button className="btn" onClick={() => setStep((s) => Math.max(1, s - 1))} disabled={step === 1}>‹ Anterior</button>
-                  <button className="btn primary" onClick={() => setStep((s) => Math.min(9, s + 1))} disabled={step === 9}>Siguiente ›</button>
+                  <button className="btn" onClick={() => setLoomisStep((s) => Math.max(1, s - 1))} disabled={loomisStep === 1}>‹ Anterior</button>
+                  <button className="btn primary" onClick={() => setLoomisStep((s) => Math.min(9, s + 1))} disabled={loomisStep === 9}>Siguiente ›</button>
+                </div>
+              </section>
+            )}
+
+            {panelOpen === 'paso' && tour === 'retrato' && portraitGuidance && (
+              <section className="step-card portrait-card">
+                <div className="step-meta">
+                  <span className="pose-pill">{getYawPitchSummary(pose)}</span>
+                  {portraitModel && portraitModel.features.alignmentDrift > 0.25 && (
+                    <span className="warn-pill">Guía movida respecto a la foto</span>
+                  )}
+                </div>
+                <h2><span className="badge">{portraitStep}</span> {portraitSp.title}</h2>
+
+                <div className="practice-chips">
+                  <button
+                    className={'chip' + (onlyNew ? ' on' : '')}
+                    onClick={() => setOnlyNew((v) => !v)}
+                    data-testid="toggle-only-new"
+                  >
+                    Solo lo nuevo
+                  </button>
+                  <button
+                    className={'chip' + (effectiveShowConstruction ? ' on' : '')}
+                    onClick={() => setShowConstruction(!effectiveShowConstruction)}
+                    data-testid="toggle-construction"
+                  >
+                    Ver construcción
+                  </button>
+                  <button
+                    className={'chip' + (comparePhoto ? ' on' : '')}
+                    onClick={() => setComparePhoto((v) => !v)}
+                    data-testid="toggle-compare"
+                  >
+                    Comparar con la foto
+                  </button>
+                  {(portraitStep === 3 || portraitStep === 4) && (
+                    <button
+                      className={'chip' + (showThirds ? ' on' : '')}
+                      onClick={() => setShowThirds((v) => !v)}
+                      data-testid="toggle-thirds"
+                    >
+                      Tercios
+                    </button>
+                  )}
+                  {portraitStep >= 6 && (
+                    <button
+                      className={'chip' + (showEraseHints ? ' on' : '')}
+                      onClick={() => setShowEraseHints((v) => !v)}
+                      data-testid="toggle-erase"
+                    >
+                      Líneas a borrar
+                    </button>
+                  )}
+                </div>
+
+                {comparePhoto && (
+                  <div className="compare-slider">
+                    <Slider
+                      label="Foto de comparación"
+                      min={0.15}
+                      max={0.85}
+                      step={0.05}
+                      value={compareAlpha}
+                      onChange={(e) => setCompareAlpha(parseFloat(e.target.value))}
+                      percent
+                    />
+                  </div>
+                )}
+
+                <div className="guide-blocks">
+                  <div className="guide-block">
+                    <span className="guide-label">Qué trazar</span>
+                    <p>{portraitGuidance.action}</p>
+                  </div>
+                  <div className="guide-block">
+                    <span className="guide-label">Por qué va ahí</span>
+                    <p>{portraitGuidance.explanation}</p>
+                  </div>
+                  <div className="guide-block check-block">
+                    <span className="guide-label">Comprueba en tu hoja</span>
+                    <p>{portraitGuidance.check}</p>
+                  </div>
+                  {portraitGuidance.poseNote && (
+                    <p className="tip">ℹ️ {portraitGuidance.poseNote}</p>
+                  )}
+                </div>
+
+                <div className="nav-buttons">
+                  <button className="btn" onClick={() => jumpToStep(Math.max(1, portraitStep - 1))} disabled={portraitStep === 1} data-testid="btn-prev">
+                    ‹ Anterior
+                  </button>
+                  <button className="btn primary" onClick={() => jumpToStep(Math.min(9, portraitStep + 1))} disabled={portraitStep === 9} data-testid="btn-next">
+                    Siguiente ›
+                  </button>
                 </div>
               </section>
             )}
 
             {panelOpen === 'ajuste' && (
               <section className="controls">
-                <p className="hint">Con «Mover guía»: arrastra con un dedo para moverla; pellizca para el tamaño; gira dos dedos para ladearla.</p>
-                <Slider label="Giro (izq. ↔ der.)" min={-85} max={85} step={1} value={pose.yaw} onChange={upd('yaw')} unit="°" />
-                <Slider label="Inclinación (arriba ↕ abajo)" min={-60} max={60} step={1} value={pose.pitch} onChange={upd('pitch')} unit="°" />
-                <Slider label="Ladeo" min={-90} max={90} step={1} value={pose.roll} onChange={upd('roll')} unit="°" />
-                <Slider label="Tamaño" min={10} max={Math.round(Math.max(photo.width, photo.height) * 0.7)} step={1} value={pose.scale} onChange={upd('scale')} unit="px" />
-                <Slider label="Largo nariz → mentón" min={0.7} max={1.45} step={0.01} value={pose.jaw} onChange={upd('jaw')} unit="×" digits={2} />
+                <p className="hint">
+                  Con «Zoom / mover» amplías sin mover la guía por accidente. Activa «Mover guía» para arrastrar, pellizcar o ladear la esfera.
+                </p>
+                {detections.length === 0 && (
+                  <p className="tip">
+                    Sin detección facial: coloca el centro de la esfera sobre el cráneo, ajusta giro, inclinación y largo de mandíbula.
+                  </p>
+                )}
+                <Slider label="Giro (izq. ↔ der.)" min={-85} max={85} step={1} value={pose.yaw} onChange={updPose('yaw')} unit="°" />
+                <Slider label="Inclinación (arriba ↕ abajo)" min={-60} max={60} step={1} value={pose.pitch} onChange={updPose('pitch')} unit="°" />
+                <Slider label="Ladeo" min={-90} max={90} step={1} value={pose.roll} onChange={updPose('roll')} unit="°" />
+                <Slider label="Tamaño" min={10} max={Math.round(Math.max(photo.width, photo.height) * 0.7)} step={1} value={pose.scale} onChange={updPose('scale')} unit="px" />
+                <Slider label="Largo nariz → mentón" min={0.7} max={1.45} step={0.01} value={pose.jaw} onChange={updPose('jaw')} unit="×" digits={2} />
                 <div className="row-buttons">
                   <button className="btn" onClick={autoFit}>{detections.length ? 'Reajustar automático' : 'Reiniciar guía'}</button>
-                  {detections.length > 1 && <button className="btn" onClick={nextFace}>Otra cara ({faceIdx + 1}/{detections.length})</button>}
+                  {detections.length > 1 && (
+                    <button className="btn" onClick={nextFace} data-testid="btn-next-face">
+                      Otra cara ({faceIdx + 1}/{detections.length})
+                    </button>
+                  )}
                 </div>
-                <hr />
-                <Slider label="Opacidad de la foto" min={0} max={1} step={0.01} value={photoAlpha} onChange={(e) => setPhotoAlpha(parseFloat(e.target.value))} percent />
-                <Slider label="Opacidad de las guías" min={0.1} max={1} step={0.01} value={guideAlpha} onChange={(e) => setGuideAlpha(parseFloat(e.target.value))} percent />
-                <div className="colors">
-                  <span>Color</span>
-                  {COLORS.map((c) => (
-                    <button key={c.value} className={`swatch ${color === c.value ? 'on' : ''}`} style={{ background: c.value }} onClick={() => setColor(c.value)} aria-label={c.name} />
-                  ))}
-                </div>
-                <label className="check"><input type="checkbox" checked={showHidden} onChange={(e) => setShowHidden(e.target.checked)} /> Líneas ocultas (punteadas)</label>
-                <label className="check"><input type="checkbox" checked={showLabels} onChange={(e) => setShowLabels(e.target.checked)} /> Nombres de las líneas</label>
+
+                {tour === 'loomis' ? (
+                  <>
+                    <hr />
+                    <Slider label="Opacidad de la foto" min={0} max={1} step={0.01} value={photoAlpha} onChange={(e) => setPhotoAlpha(parseFloat(e.target.value))} percent />
+                    <Slider label="Opacidad de las guías" min={0.1} max={1} step={0.01} value={guideAlpha} onChange={(e) => setGuideAlpha(parseFloat(e.target.value))} percent />
+                    <div className="colors">
+                      <span>Color</span>
+                      {COLORS.map((c) => (
+                        <button key={c.value} className={'swatch ' + (color === c.value ? 'on' : '')} style={{ background: c.value }} onClick={() => setColor(c.value)} aria-label={c.name} />
+                      ))}
+                    </div>
+                    <label className="check"><input type="checkbox" checked={showHidden} onChange={(e) => setShowHidden(e.target.checked)} /> Mostrar líneas del lado oculto</label>
+                    <label className="check"><input type="checkbox" checked={showLabels} onChange={(e) => setShowLabels(e.target.checked)} /> Mostrar etiquetas (cejas, nariz…)</label>
+                  </>
+                ) : (
+                  <>
+                    <hr />
+                    <p className="hint"><strong>Silueta y zonas (pasos 5–9)</strong>: ajusta si el cabello o la ropa se confunden con el fondo, u oculta zonas fuera de plano.</p>
+                    <Slider
+                      label="Separación del fondo"
+                      min={-0.35}
+                      max={0.35}
+                      step={0.05}
+                      value={silhouette.threshold}
+                      onChange={(e) => setSilhouette((s) => ({ ...s, threshold: parseFloat(e.target.value) }))}
+                      digits={2}
+                    />
+                    <Slider
+                      label="Ajuste del borde"
+                      min={-0.25}
+                      max={0.25}
+                      step={0.05}
+                      value={silhouette.expand}
+                      onChange={(e) => setSilhouette((s) => ({ ...s, expand: parseFloat(e.target.value) }))}
+                      digits={2}
+                    />
+                    <div className="zone-checks">
+                      <label className="check"><input type="checkbox" checked={silhouette.showHair} onChange={(e) => setSilhouette((s) => ({ ...s, showHair: e.target.checked }))} /> Cabello</label>
+                      <label className="check"><input type="checkbox" checked={silhouette.showEars} onChange={(e) => setSilhouette((s) => ({ ...s, showEars: e.target.checked }))} /> Orejas</label>
+                      <label className="check"><input type="checkbox" checked={silhouette.showNeck} onChange={(e) => setSilhouette((s) => ({ ...s, showNeck: e.target.checked }))} /> Cuello</label>
+                      <label className="check"><input type="checkbox" checked={silhouette.showShoulders} onChange={(e) => setSilhouette((s) => ({ ...s, showShoulders: e.target.checked }))} /> Hombros / ropa</label>
+                    </div>
+                  </>
+                )}
               </section>
             )}
 
-            {panelOpen === 'exportar' && (
+            {panelOpen === 'exportar' && tour === 'loomis' && (
               <section className="controls">
-                <button className="btn primary wide" onClick={doZip} disabled={busy}>Capas para Procreate (ZIP)</button>
-                <p className="hint">La foto (JPG) y 9 PNG transparentes del mismo tamaño: una capa por paso y la construcción completa.</p>
-                <button className="btn wide" onClick={doComposite} disabled={busy}>Imagen combinada (PNG)</button>
-                <button className="btn wide" onClick={doShare} disabled={busy}>Compartir imagen… (Fotos, Procreate)</button>
-                <p className="hint">La imagen combinada usa el paso actual ({step}) y las opacidades elegidas.</p>
+                <button className="btn primary big" onClick={doClassicZip} disabled={busy} data-testid="export-classic-zip">
+                  Capas para Procreate (ZIP)
+                </button>
+                <p className="hint">Descarga la foto + 9 PNG transparentes del tamaño exacto del encuadre, listas para importar en Procreate.</p>
+                <div className="row-buttons">
+                  <button className="btn" onClick={doClassicComposite} disabled={busy}>Guardar PNG paso {loomisStep}</button>
+                  <button className="btn" onClick={doClassicShare} disabled={busy}>Compartir</button>
+                </div>
+                <p className="hint">La imagen combinada usa el paso actual ({loomisStep}) y las opacidades elegidas.</p>
                 <details>
                   <summary>Cómo llevarlo a Procreate</summary>
                   <ol>
@@ -409,9 +1060,39 @@ export default function App() {
               </section>
             )}
 
+            {panelOpen === 'exportar' && tour === 'retrato' && (
+              <section className="controls">
+                <button className="btn primary big" onClick={doPortraitZip} disabled={busy} data-testid="export-portrait-zip">
+                  ZIP Retrato para Procreate
+                </button>
+                <p className="hint">
+                  Incluye la foto recortada, 4 capas auxiliares transparentes (01–04), 5 capas de dibujo y sombreado separadas (05–09), el acabado final sobre blanco y la guía de qué capas apagar.
+                </p>
+                <div className="row-buttons">
+                  <button className="btn" onClick={doPortraitPng} disabled={busy} data-testid="export-portrait-png">
+                    Guardar PNG paso {portraitStep}
+                  </button>
+                </div>
+                <details open>
+                  <summary>Capas separadas en Procreate</summary>
+                  <ol>
+                    <li>Importa <code>00_foto_referencia.jpg</code> para fijar el tamaño exacto ({photo.width}×{photo.height} px).</li>
+                    <li>Inserta las capas 01 a 09 encima; todas encajan al píxel.</li>
+                    <li>Al llegar a la línea limpia (paso 6), apaga <code>01_aux</code> a <code>04_aux</code>: tus rasgos quedan intactos sin las guías.</li>
+                  </ol>
+                </details>
+              </section>
+            )}
+
             <div className="thumbs" role="tablist" aria-label="Pasos">
-              {STEPS.map((s, i) => (
-                <button key={i} className={`thumb ${step === i + 1 ? 'on' : ''}`} onClick={() => { setStep(i + 1); setPanelOpen('paso'); }} title={s.title} data-testid={`thumb-${i + 1}`}>
+              {(tour === 'loomis' ? STEPS : PORTRAIT_STEPS).map((s, i) => (
+                <button
+                  key={i}
+                  className={'thumb ' + (step === i + 1 ? 'on' : '')}
+                  onClick={() => jumpToStep(i + 1)}
+                  title={s.title}
+                  data-testid={'thumb-' + (i + 1)}
+                >
                   <canvas ref={(el) => { thumbRefs.current[i] = el; }} />
                   <span>{i + 1}</span>
                 </button>
@@ -420,12 +1101,53 @@ export default function App() {
           </aside>
         )}
       </main>
+
+      {cropModalOpen && sourcePhoto && cropPreviewRect && (
+        <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Confirmar encuadre" data-testid="crop-modal">
+          <div className="crop-dialog">
+            <h2>Confirmar encuadre</h2>
+            <p className="hint">Este mismo encuadre se usará en pantalla, miniaturas y exportaciones a Procreate.</p>
+            <div className="crop-preview">
+              <div className="crop-img-wrap">
+                <img src={sourceUrl} alt="Vista previa del encuadre" />
+                <div
+                  className="crop-box"
+                  style={{
+                    left: (cropPreviewRect.x / sourcePhoto.width) * 100 + '%',
+                    top: (cropPreviewRect.y / sourcePhoto.height) * 100 + '%',
+                    width: (cropPreviewRect.w / sourcePhoto.width) * 100 + '%',
+                    height: (cropPreviewRect.h / sourcePhoto.height) * 100 + '%',
+                  }}
+                />
+              </div>
+            </div>
+            <div className="crop-aspects">
+              {(['original', '3:4', '4:5', '1:1'] as CropAspect[]).map((asp) => (
+                <button
+                  key={asp}
+                  className={'chip' + (cropConfig.aspect === asp ? ' on' : '')}
+                  onClick={() => setCropConfig((c) => ({ ...c, aspect: asp }))}
+                >
+                  {asp === 'original' ? 'Original' : asp}
+                </button>
+              ))}
+            </div>
+            <Slider label="Acercar encuadre" min={1} max={2.2} step={0.05} value={cropConfig.zoom} onChange={(e) => setCropConfig((c) => ({ ...c, zoom: parseFloat(e.target.value) }))} unit="×" digits={2} />
+            <Slider label="Mover horizontal" min={-1} max={1} step={0.05} value={cropConfig.offsetX} onChange={(e) => setCropConfig((c) => ({ ...c, offsetX: parseFloat(e.target.value) }))} digits={2} />
+            <Slider label="Mover vertical" min={-1} max={1} step={0.05} value={cropConfig.offsetY} onChange={(e) => setCropConfig((c) => ({ ...c, offsetY: parseFloat(e.target.value) }))} digits={2} />
+            <div className="row-buttons">
+              {photo && <button className="btn" onClick={() => setCropModalOpen(false)}>Cancelar</button>}
+              <button className="btn primary" onClick={confirmCrop} data-testid="confirm-crop">Confirmar encuadre</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
 
 function Slider(p: { label: string; min: number; max: number; step: number; value: number; onChange: (e: React.ChangeEvent<HTMLInputElement>) => void; unit?: string; percent?: boolean; digits?: number }) {
-  const shown = p.percent ? `${Math.round(p.value * 100)} %` : `${p.value.toFixed(p.digits ?? 0)}${p.unit ?? ''}`;
+  const shown = p.percent ? Math.round(p.value * 100) + ' %' : p.value.toFixed(p.digits ?? 0) + (p.unit ?? '');
   return (
     <label className="slider">
       <span className="slider-head"><span>{p.label}</span><b>{shown}</b></span>
