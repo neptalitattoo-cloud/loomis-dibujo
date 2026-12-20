@@ -14,6 +14,10 @@ function makeCanvas(w: number, h: number) {
   c.width = w; c.height = h;
   return c;
 }
+function releaseCanvas(c: HTMLCanvasElement) {
+  c.width = 0;
+  c.height = 0;
+}
 
 export function download(blob: Blob, name: string) {
   const url = URL.createObjectURL(blob);
@@ -26,21 +30,26 @@ export function download(blob: Blob, name: string) {
 }
 
 // ---------------------------------------------------------------------------
-// Exportación clásica («Construcción Loomis») — intacta
+// Exportación clásica («Construcción Loomis») — intacta y con limpieza de memoria
 
 export async function compositeBlob(photo: HTMLCanvasElement, pose: Pose, upTo: number, photoAlpha: number, guideAlpha: number, st: ExportStyle) {
   const c = makeCanvas(photo.width, photo.height);
-  const ctx = c.getContext('2d')!;
-  ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, c.width, c.height);
-  ctx.globalAlpha = photoAlpha;
-  ctx.drawImage(photo, 0, 0);
-  ctx.globalAlpha = 1;
   const g = makeCanvas(photo.width, photo.height);
-  drawGuides(g.getContext('2d')!, pose, { upTo, color: st.color, accent: st.color, showHidden: st.showHidden, showLabels: false });
-  ctx.globalAlpha = guideAlpha;
-  ctx.drawImage(g, 0, 0);
-  return canvasToBlob(c);
+  try {
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.globalAlpha = photoAlpha;
+    ctx.drawImage(photo, 0, 0);
+    ctx.globalAlpha = 1;
+    drawGuides(g.getContext('2d')!, pose, { upTo, color: st.color, accent: st.color, showHidden: st.showHidden, showLabels: false });
+    ctx.globalAlpha = guideAlpha;
+    ctx.drawImage(g, 0, 0);
+    return await canvasToBlob(c);
+  } finally {
+    releaseCanvas(g);
+    releaseCanvas(c);
+  }
 }
 
 const README = `Loomis paso a paso — capas para Procreate
@@ -62,14 +71,20 @@ En el iPad:
 export async function layersZip(photo: HTMLCanvasElement, pose: Pose, st: ExportStyle, onProgress?: (i: number) => void) {
   const zip = new JSZip();
   zip.file('00_foto.jpg', await new Promise<Blob>((res, rej) => photo.toBlob((b) => (b ? res(b) : rej(new Error('JPG'))), 'image/jpeg', 0.92)));
-  for (let i = 1; i <= 9; i++) {
-    onProgress?.(i);
-    const c = makeCanvas(photo.width, photo.height);
-    const ctx = c.getContext('2d')!;
-    if (i < 9) drawGuides(ctx, pose, { upTo: 9, only: i, color: st.color, accent: st.color, showHidden: st.showHidden, showLabels: false });
-    else drawGuides(ctx, pose, { upTo: 9, color: st.color, accent: st.color, showHidden: st.showHidden, showLabels: false });
-    zip.file(STEPS[i - 1].file + '.png', await canvasToBlob(c));
-    await new Promise((r) => setTimeout(r, 0));
+  // M5: reutilizar un único canvas de exportación para reducir presión de memoria en iPad
+  const c = makeCanvas(photo.width, photo.height);
+  const ctx = c.getContext('2d')!;
+  try {
+    for (let i = 1; i <= 9; i++) {
+      onProgress?.(i);
+      ctx.clearRect(0, 0, c.width, c.height);
+      if (i < 9) drawGuides(ctx, pose, { upTo: 9, only: i, color: st.color, accent: st.color, showHidden: st.showHidden, showLabels: false });
+      else drawGuides(ctx, pose, { upTo: 9, color: st.color, accent: st.color, showHidden: st.showHidden, showLabels: false });
+      zip.file(STEPS[i - 1].file + '.png', await canvasToBlob(c));
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  } finally {
+    releaseCanvas(c);
   }
   zip.file('LEEME.txt', README);
   return zip.generateAsync({ type: 'blob', compression: 'STORE' });
@@ -84,20 +99,24 @@ export async function portraitStepBlob(
   opts: PortraitRenderOpts & { comparePhoto?: boolean; compareAlpha?: number }
 ) {
   const c = makeCanvas(photo.width, photo.height);
-  const ctx = c.getContext('2d')!;
-  ctx.fillStyle = '#faf9f5';
-  ctx.fillRect(0, 0, c.width, c.height);
+  try {
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#faf9f5';
+    ctx.fillRect(0, 0, c.width, c.height);
 
-  if (opts.comparePhoto) {
-    ctx.save();
-    ctx.globalAlpha = opts.compareAlpha ?? 0.45;
-    ctx.drawImage(photo, 0, 0);
-    ctx.restore();
-    drawPortraitStep(ctx, model, { ...opts, transparentBg: true });
-  } else {
-    drawPortraitStep(ctx, model, { ...opts, transparentBg: false });
+    if (opts.comparePhoto) {
+      ctx.save();
+      ctx.globalAlpha = opts.compareAlpha ?? 0.45;
+      ctx.drawImage(photo, 0, 0);
+      ctx.restore();
+      drawPortraitStep(ctx, model, { ...opts, transparentBg: true });
+    } else {
+      drawPortraitStep(ctx, model, { ...opts, transparentBg: false });
+    }
+    return await canvasToBlob(c);
+  } finally {
+    releaseCanvas(c);
   }
-  return canvasToBlob(c);
 }
 
 interface ProcreateLayerDef {
@@ -107,6 +126,8 @@ interface ProcreateLayerDef {
   transparent: boolean;
 }
 
+// A5: las capas definitivas (05, 06, 08, 09) se renderizan con el contexto canónico del acabado final (step 9)
+// para que al superponerlas sobre blanco reconstruyan exactamente 10_acabado_final_sobre_blanco.png.
 const PROCREATE_LAYERS: ProcreateLayerDef[] = [
   // Líneas auxiliares de construcción (se pueden apagar sin perder los rasgos)
   { file: '01_aux_esfera.png', layers: ['sphere'], stepForContext: 1, transparent: true },
@@ -114,10 +135,10 @@ const PROCREATE_LAYERS: ProcreateLayerDef[] = [
   { file: '03_aux_plano_mandibula_tercios.png', layers: ['planes', 'thirds'], stepForContext: 3, transparent: true },
   { file: '04_aux_ubicacion_rasgos.png', layers: ['features_guide'], stepForContext: 4, transparent: true },
   // Dibujo definitivo y sombreado (separados de las guías auxiliares)
-  { file: '05_dibujo_silueta_y_masas.png', layers: ['silhouette'], stepForContext: 5, transparent: true },
-  { file: '06_dibujo_linea_limpia.png', layers: ['clean_line'], stepForContext: 6, transparent: true },
+  { file: '05_dibujo_silueta_y_masas.png', layers: ['silhouette'], stepForContext: 9, transparent: true },
+  { file: '06_dibujo_linea_limpia.png', layers: ['clean_line'], stepForContext: 9, transparent: true },
   { file: '07_sombra_mapa_3_valores.png', layers: ['value_map'], stepForContext: 7, transparent: true },
-  { file: '08_sombra_tramas_volumen.png', layers: ['hatching'], stepForContext: 8, transparent: true },
+  { file: '08_sombra_tramas_volumen.png', layers: ['hatching'], stepForContext: 9, transparent: true },
   { file: '09_dibujo_acabado_trazos.png', layers: ['finish'], stepForContext: 9, transparent: true },
 ];
 
@@ -125,19 +146,21 @@ const PORTRAIT_README = `Retrato guiado (Loomis paso a paso) — capas para Proc
 
 Todas las imágenes comparten el tamaño exacto del encuadre de trabajo, así que encajan al píxel.
 
-CONTENIDO DEL ZIP
+CONTENIDO DEL ZIP (orden de abajo hacia arriba en Procreate)
 00_foto_referencia.jpg            la foto recortada de referencia
 
 — CAPAS AUXILIARES (apágalas cuando tengas la línea limpia) —
 01_aux_esfera.png                 esfera del cráneo
 02_aux_giro_y_ejes.png            eje central curvo y línea de cejas
-03_aux_plano_mandibula_tercios.png plano lateral, mandíbula, mentón y tercios
+03_aux_plano_mandibula_tercios.png plano lateral, mandíbula y mentón (y tercios si están activos)
 04_aux_ubicacion_rasgos.png       ubicación ligera de ojos, nariz, cejas y boca
 
-— CAPAS DE DIBUJO DEFINITIVO (no se borran al ocultar las auxiliares) —
-05_dibujo_silueta_y_masas.png     silueta de cabello, orejas, cuello y hombros
+— CAPA DE ESTUDIO DE VALORES (úsala en el paso 7 y apágala en el acabado final) —
+07_sombra_mapa_3_valores.png      mapa de luz, medio tono y sombra (solo estudio)
+
+— CAPAS DE DIBUJO DEFINITIVO (en este orden sobre fondo blanco reconstruyen el acabado final exacto) —
+05_dibujo_silueta_y_masas.png     silueta de cabello/cráneo, orejas, cuello y hombros
 06_dibujo_linea_limpia.png        parecido y línea limpia
-07_sombra_mapa_3_valores.png      mapa de luz, medio tono y sombra
 08_sombra_tramas_volumen.png      tramas que siguen la forma
 09_dibujo_acabado_trazos.png      acentos oscuros y textura selectiva
 
@@ -147,11 +170,13 @@ CONTENIDO DEL ZIP
 CÓMO USARLO EN PROCREATE (iPad)
 1. Descomprime el ZIP en la app Archivos.
 2. Abre Procreate › Importar › 00_foto_referencia.jpg (crea el lienzo al tamaño exacto).
-3. Inserta las capas 01 a 09 encima de la foto (puedes arrastrar varias a la vez con Split View).
-4. Apaga la capa de la foto (00) mientras practicas en una capa nueva.
-5. Cuando termines el paso 6 (línea limpia), APAGA las capas auxiliares 01_aux a 04_aux:
-   tus rasgos en 05_dibujo y 06_dibujo quedarán limpios y listos para sombrear.
-6. En el paso 8 y 9, puedes apagar también 07_sombra_mapa_3_valores.png si prefieres ver solo las tramas.
+3. Inserta las capas 01 a 09 encima de la foto (en orden ascendente de 01 abajo a 09 arriba).
+4. Apaga la capa de la foto (00) y deja el fondo blanco encendido mientras practicas.
+5. Al terminar el paso 6 (línea limpia), APAGA las capas auxiliares 01_aux a 04_aux:
+   tus rasgos en 05_dibujo y 06_dibujo quedarán intactos.
+6. Al llegar al acabado final (pasos 8 y 9), APAGA también 07_sombra_mapa_3_valores.png.
+   Con solo 05, 06, 08 y 09 encendidas sobre fondo blanco obtendrás el resultado idéntico a
+   10_acabado_final_sobre_blanco.png.
 `;
 
 export async function portraitProcreateZip(
@@ -167,33 +192,40 @@ export async function portraitProcreateZip(
     await new Promise<Blob>((res, rej) => photo.toBlob((b) => (b ? res(b) : rej(new Error('JPG'))), 'image/jpeg', 0.92))
   );
 
-  for (let i = 0; i < PROCREATE_LAYERS.length; i++) {
-    onProgress?.(i + 1, total);
-    const def = PROCREATE_LAYERS[i];
-    const c = makeCanvas(photo.width, photo.height);
-    const ctx = c.getContext('2d')!;
-    drawPortraitStep(ctx, model, {
-      step: def.stepForContext,
-      layerFilter: def.layers,
-      showThirds: opts.showThirds,
-      transparentBg: def.transparent,
-    });
-    zip.file(def.file, await canvasToBlob(c));
-    await new Promise((r) => setTimeout(r, 0));
-  }
+  // M5: reutilizar un único canvas de exportación para todas las capas y la referencia final
+  const c = makeCanvas(photo.width, photo.height);
+  const ctx = c.getContext('2d')!;
+  try {
+    for (let i = 0; i < PROCREATE_LAYERS.length; i++) {
+      onProgress?.(i + 1, total);
+      const def = PROCREATE_LAYERS[i];
+      ctx.clearRect(0, 0, c.width, c.height);
+      // B2: respetar explícitamente opts.showThirds al construir la capa 03
+      const layers = opts.showThirds ? def.layers : def.layers.filter((id) => id !== 'thirds');
+      drawPortraitStep(ctx, model, {
+        step: def.stepForContext,
+        layerFilter: layers,
+        showThirds: opts.showThirds,
+        transparentBg: def.transparent,
+      });
+      zip.file(def.file, await canvasToBlob(c));
+      await new Promise((r) => setTimeout(r, 0));
+    }
 
-  onProgress?.(total, total);
-  const finalC = makeCanvas(photo.width, photo.height);
-  const fctx = finalC.getContext('2d')!;
-  drawPortraitStep(fctx, model, {
-    step: 9,
-    showConstruction: false,
-    showEraseHints: false,
-    showThirds: false,
-    transparentBg: false,
-    paperColor: '#ffffff',
-  });
-  zip.file('10_acabado_final_sobre_blanco.png', await canvasToBlob(finalC));
+    onProgress?.(total, total);
+    ctx.clearRect(0, 0, c.width, c.height);
+    drawPortraitStep(ctx, model, {
+      step: 9,
+      showConstruction: false,
+      showEraseHints: false,
+      showThirds: false,
+      transparentBg: false,
+      paperColor: '#ffffff',
+    });
+    zip.file('10_acabado_final_sobre_blanco.png', await canvasToBlob(c));
+  } finally {
+    releaseCanvas(c);
+  }
   zip.file('GUIA_PROCREATE.txt', PORTRAIT_README);
   return zip.generateAsync({ type: 'blob', compression: 'STORE' });
 }

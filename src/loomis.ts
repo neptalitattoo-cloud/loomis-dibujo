@@ -43,7 +43,15 @@ export function anglesFromRotation(R: Mat3) {
   return { yaw: yaw / DEG, pitch: pitch / DEG, roll: roll / DEG };
 }
 
-function mul(A: Mat3, B: Mat3): Mat3 {
+export function transpose(R: Mat3): Mat3 {
+  return [
+    [R[0][0], R[1][0], R[2][0]],
+    [R[0][1], R[1][1], R[2][1]],
+    [R[0][2], R[1][2], R[2][2]],
+  ];
+}
+
+export function mul(A: Mat3, B: Mat3): Mat3 {
   const C: Mat3 = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
   for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++)
     for (let k = 0; k < 3; k++) C[i][j] += A[i][k] * B[k][j];
@@ -65,8 +73,28 @@ const cross = (a: Vec3, b: Vec3): Vec3 => [a[1] * b[2] - a[2] * b[1], a[2] * b[0
 // ---------------------------------------------------------------------------
 // Primitivas de guía
 
+export type SegmentKind =
+  | 'centerAxis'
+  | 'browLine'
+  | 'sidePlane'
+  | 'sideCross'
+  | 'hairThird'
+  | 'noseThird'
+  | 'chinThird'
+  | 'faceAxis'
+  | 'jaw'
+  | 'frontPlane'
+  | 'ear'
+  | 'eyeLine'
+  | 'eye'
+  | 'nose'
+  | 'mouth'
+  | 'neck'
+  | 'hair';
+
 export interface Guide3D {
   step: number; // paso (1..8) en que aparece
+  kind: SegmentKind;
   pts: Vec3[];
   nrm: Vec3[] | Vec3; // normal por punto o común (para decidir si es visible)
   closed?: boolean;
@@ -76,6 +104,7 @@ export interface Guide3D {
 }
 export interface Segment {
   step: number;
+  kind: SegmentKind;
   pts: [number, number][];
   hidden: boolean;
   weight: number;
@@ -91,44 +120,44 @@ export function buildGuides(jaw: number): Guide3D[] {
   const chinY = -(1 + jaw) * u;
 
   // Paso 2 — línea central (meridiano) y línea de cejas (ecuador)
-  g.push({ step: 2, pts: range(0, 2 * Math.PI, 96).map((t) => [0, Math.sin(t), Math.cos(t)] as Vec3), nrm: [], closed: true });
+  g.push({ step: 2, kind: 'centerAxis', pts: range(0, 2 * Math.PI, 96).map((t) => [0, Math.sin(t), Math.cos(t)] as Vec3), nrm: [], closed: true });
   g[g.length - 1].nrm = g[g.length - 1].pts;
   {
     const pts = range(0, 2 * Math.PI, 96).map((t) => [Math.sin(t), 0, Math.cos(t)] as Vec3);
-    g.push({ step: 2, pts, nrm: pts, closed: true, label: 'cejas' });
+    g.push({ step: 2, kind: 'browLine', pts, nrm: pts, closed: true, label: 'cejas' });
   }
 
   // Paso 3 — planos laterales con su cruz
   for (const sx of [-1, 1]) {
     const n: Vec3 = [sx, 0, 0];
-    g.push({ step: 3, pts: range(0, 2 * Math.PI, 64).map((t) => [sx * d, u * Math.sin(t), u * Math.cos(t)] as Vec3), nrm: n, closed: true });
-    g.push({ step: 3, pts: range(-u, u, 8).map((y) => [sx * d, y, 0] as Vec3), nrm: n, weight: 0.7 });
-    g.push({ step: 3, pts: range(-u, u, 8).map((z) => [sx * d, 0, z] as Vec3), nrm: n, weight: 0.7 });
+    g.push({ step: 3, kind: 'sidePlane', pts: range(0, 2 * Math.PI, 64).map((t) => [sx * d, u * Math.sin(t), u * Math.cos(t)] as Vec3), nrm: n, closed: true });
+    g.push({ step: 3, kind: 'sideCross', pts: range(-u, u, 8).map((y) => [sx * d, y, 0] as Vec3), nrm: n, weight: 0.7 });
+    g.push({ step: 3, kind: 'sideCross', pts: range(-u, u, 8).map((z) => [sx * d, 0, z] as Vec3), nrm: n, weight: 0.7 });
   }
 
   // Paso 4 — tercios: nacimiento del pelo, base de la nariz, mentón + eje de la cara
   {
     const pts = range(0, Math.PI, 48).map((t) => [d * Math.cos(t), u, d * Math.sin(t)] as Vec3);
-    g.push({ step: 4, pts, nrm: pts, label: 'pelo' });
+    g.push({ step: 4, kind: 'hairThird', pts, nrm: pts, label: 'pelo' });
   }
   {
     const pts = range(0, Math.PI, 48).map((t) => [d * Math.cos(t), -u, FACE_Z_NOSE * Math.sin(t)] as Vec3);
-    g.push({ step: 4, pts, nrm: pts.map((p) => norm([p[0], 0, p[2]])), label: 'nariz' });
+    g.push({ step: 4, kind: 'noseThird', pts, nrm: pts.map((p) => norm([p[0], 0, p[2]])), label: 'nariz' });
   }
   {
     const pts = range(-0.3, 0.3, 12).map((x) => [x, chinY, FACE_Z_CHIN - 0.6 * x * x] as Vec3);
-    g.push({ step: 4, pts, nrm: [0, -0.2, 1], label: 'mentón' });
+    g.push({ step: 4, kind: 'chinThird', pts, nrm: [0, -0.2, 1], label: 'mentón' });
   }
-  g.push({ step: 4, pts: [[0, u, Math.sqrt(1 - u * u)], [0, 0, FACE_Z_BROW], [0, -u, FACE_Z_NOSE], [0, chinY, FACE_Z_CHIN]], nrm: [0, 0, 1] });
+  g.push({ step: 4, kind: 'faceAxis', pts: [[0, u, Math.sqrt(1 - u * u)], [0, 0, FACE_Z_BROW], [0, -u, FACE_Z_NOSE], [0, chinY, FACE_Z_CHIN]], nrm: [0, 0, 1] });
 
   // Paso 5 — mandíbula y mentón
   for (const sx of [-1, 1]) {
     const n = norm([sx * 0.8, -0.2, 0.45]);
     const gonion: Vec3 = [sx * 0.64, -u - 0.5 * jaw * u, -0.18];
     const chinCorner: Vec3 = [sx * 0.3, chinY, FACE_Z_CHIN - 0.06];
-    g.push({ step: 5, pts: [[sx * d, -0.8 * u, -0.32], gonion, chinCorner], nrm: n, weight: 1.1 });
+    g.push({ step: 5, kind: 'jaw', pts: [[sx * d, -0.8 * u, -0.32], gonion, chinCorner], nrm: n, weight: 1.1 });
     // límite del plano frontal: del frente del óvalo lateral al mentón
-    g.push({ step: 5, pts: [[sx * d * 0.97, -0.15 * u, 0.62], [sx * 0.55, -u, 0.68], chinCorner], nrm: norm([sx * 0.5, 0, 0.85]), weight: 0.7 });
+    g.push({ step: 5, kind: 'frontPlane', pts: [[sx * d * 0.97, -0.15 * u, 0.62], [sx * 0.55, -u, 0.68], chinCorner], nrm: norm([sx * 0.5, 0, 0.85]), weight: 0.7 });
   }
 
   // Paso 6 — orejas (en el plano lateral, detrás de la vertical, entre cejas y nariz)
@@ -138,7 +167,7 @@ export function buildGuides(jaw: number): Guide3D[] {
       const zz = -0.2 + 0.17 * Math.cos(t) * (Math.sin(t) > 0 ? 1 : 0.8);
       return [sx * (d + 0.03), yy, zz] as Vec3;
     });
-    g.push({ step: 6, pts, nrm: [sx, 0, 0.15], closed: true, hideBack: true });
+    g.push({ step: 6, kind: 'ear', pts, nrm: [sx, 0, 0.15], closed: true, hideBack: true });
   }
 
   // Paso 7 — ojos, nariz y boca
@@ -146,7 +175,7 @@ export function buildGuides(jaw: number): Guide3D[] {
   {
     const r = Math.sqrt(1 - eyeY * eyeY);
     const pts = range(25 * DEG, 155 * DEG, 40).map((t) => [r * Math.cos(t), eyeY, r * Math.sin(t)] as Vec3);
-    g.push({ step: 7, pts, nrm: pts, weight: 0.6, label: 'ojos' });
+    g.push({ step: 7, kind: 'eyeLine', pts, nrm: pts, weight: 0.6, label: 'ojos' });
   }
   for (const sx of [-1, 1]) {
     const x0 = sx * 0.34;
@@ -155,19 +184,19 @@ export function buildGuides(jaw: number): Guide3D[] {
       const y = eyeY + (Math.sin(t) > 0 ? 0.055 : 0.035) * Math.sin(t);
       return [x, y, Math.sqrt(Math.max(0, 1 - x * x - y * y))] as Vec3;
     });
-    g.push({ step: 7, pts, nrm: pts, closed: true });
+    g.push({ step: 7, kind: 'eye', pts, nrm: pts, closed: true });
   }
   // nariz: puente, alas y base
-  g.push({ step: 7, pts: [[-0.06, -0.12 * u, 0.99], [-0.09, -0.8 * u, 1.02], [-0.17, -u, 0.93], [-0.06, -1.02 * u, 1.0], [0.06, -1.02 * u, 1.0], [0.17, -u, 0.93], [0.09, -0.8 * u, 1.02], [0.06, -0.12 * u, 0.99]], nrm: [0, 0, 1] });
+  g.push({ step: 7, kind: 'nose', pts: [[-0.06, -0.12 * u, 0.99], [-0.09, -0.8 * u, 1.02], [-0.17, -u, 0.93], [-0.06, -1.02 * u, 1.0], [0.06, -1.02 * u, 1.0], [0.17, -u, 0.93], [0.09, -0.8 * u, 1.02], [0.06, -0.12 * u, 0.99]], nrm: [0, 0, 1] });
   {
     const mouthY = -u - 0.36 * jaw * u;
     const pts = range(-0.25, 0.25, 12).map((x) => [x, mouthY, 0.92 - 0.8 * x * x] as Vec3);
-    g.push({ step: 7, pts, nrm: [0, 0, 1], label: 'boca' });
+    g.push({ step: 7, kind: 'mouth', pts, nrm: [0, 0, 1], label: 'boca' });
   }
 
   // Paso 8 — cuello (el pelo se añade en 2D al proyectar)
   for (const sx of [-1, 1]) {
-    g.push({ step: 8, pts: [[sx * 0.42, -(1 + 0.8 * jaw) * u, -0.36], [sx * 0.42, -(1.4 + jaw) * u, -0.36], [sx * 0.47, -(2.2 + jaw) * u, -0.34]], nrm: [0, 0, 1] });
+    g.push({ step: 8, kind: 'neck', pts: [[sx * 0.42, -(1 + 0.8 * jaw) * u, -0.36], [sx * 0.42, -(1.4 + jaw) * u, -0.36], [sx * 0.47, -(2.2 + jaw) * u, -0.34]], nrm: [0, 0, 1] });
   }
   return g;
 }
@@ -193,7 +222,7 @@ export function project(pose: Pose): Projected {
       if (g.hideBack && h) { cur = null; continue; }
       if (!cur || cur.hidden !== h) {
         const prev = cur;
-        cur = { step: g.step, pts: [], hidden: h, weight: g.weight ?? 1 };
+        cur = { step: g.step, kind: g.kind, pts: [], hidden: h, weight: g.weight ?? 1 };
         if (prev && prev.pts.length) cur.pts.push(prev.pts[prev.pts.length - 1]);
         segments.push(cur);
       }
@@ -216,7 +245,7 @@ export function project(pose: Pose): Projected {
       const wob = 1 + 0.025 * Math.sin(a * 9);
       return [pose.cx + up[0] * pose.scale * 0.06 + Math.cos(a) * rr * wob, pose.cy - up[1] * pose.scale * 0.06 + Math.sin(a) * rr * wob];
     });
-    segments.push({ step: 8, pts, hidden: false, weight: 1.1 });
+    segments.push({ step: 8, kind: 'hair', pts, hidden: false, weight: 1.1 });
   }
 
   return { segments, labels, circle: { x: pose.cx, y: pose.cy, r: pose.scale } };

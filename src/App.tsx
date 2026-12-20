@@ -17,15 +17,16 @@ import {
   portraitStepBlob,
 } from './exporter';
 import {
-  analyzePortraitImage,
+  analyzePortraitFromBase,
   buildFeatureGeometry,
   buildPortraitModel,
   DEFAULT_SILHOUETTE,
+  extractBaseImageData,
   type PortraitModel,
   type SilhouetteSettings,
 } from './portrait';
 
-const MAX_SIDE = 2048; // resolución de trabajo segura para iPad
+const MAX_SIDE = 2400; // M11: mantener resolución de trabajo clásica
 const COLORS = [
   { name: 'Azul', value: '#1f6feb' },
   { name: 'Rojo', value: '#e5383b' },
@@ -33,7 +34,7 @@ const COLORS = [
   { name: 'Blanco', value: '#ffffff' },
 ];
 const ACCENT = '#ff7a00';
-const DEBUG = new URLSearchParams(location.search).has('debug');
+const DEBUG = typeof location !== 'undefined' && new URLSearchParams(location.search).has('debug');
 
 type Tour = 'loomis' | 'retrato';
 type GestureMode = 'guia' | 'vista';
@@ -42,7 +43,13 @@ type CropAspect = 'original' | '3:4' | '4:5' | '1:1';
 interface View { x: number; y: number; z: number }
 interface CropConfig { aspect: CropAspect; zoom: number; offsetX: number; offsetY: number }
 
+const DEFAULT_CROP: CropConfig = { aspect: 'original', zoom: 1, offsetX: 0, offsetY: 0 };
+
 function clamp(v: number, a: number, b: number) { return Math.max(a, Math.min(b, v)); }
+
+function isIdentityCrop(cfg: CropConfig) {
+  return cfg.aspect === 'original' && Math.abs(cfg.zoom - 1) < 1e-4 && Math.abs(cfg.offsetX) < 1e-4 && Math.abs(cfg.offsetY) < 1e-4;
+}
 
 function computeCropRect(srcW: number, srcH: number, cfg: CropConfig) {
   let targetRatio = srcW / srcH;
@@ -68,12 +75,32 @@ function computeCropRect(srcW: number, srcH: number, cfg: CropConfig) {
 }
 
 function cropCanvas(src: HTMLCanvasElement, cfg: CropConfig): HTMLCanvasElement {
+  // M5: evitar duplicar el canvas cuando el recorte es idéntico al original
+  if (isIdentityCrop(cfg)) return src;
   const r = computeCropRect(src.width, src.height, cfg);
   const c = document.createElement('canvas');
   c.width = r.w;
   c.height = r.h;
-  c.getContext('2d')!.drawImage(src, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+  const ctx = c.getContext('2d');
+  if (!ctx) throw new Error('No se pudo crear el lienzo de recorte');
+  ctx.drawImage(src, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
   return c;
+}
+
+function canvasToObjectUrl(c: HTMLCanvasElement, quality = 0.92): Promise<string> {
+  return new Promise((res, rej) => {
+    c.toBlob(
+      (b) => (b ? res(URL.createObjectURL(b)) : rej(new Error('No se pudo preparar la vista de la imagen'))),
+      'image/jpeg',
+      quality
+    );
+  });
+}
+
+function safeRevoke(url: string | null | undefined, keep?: (string | null | undefined)[]) {
+  if (!url || !url.startsWith('blob:')) return;
+  if (keep?.includes(url)) return;
+  URL.revokeObjectURL(url);
 }
 
 export default function App() {
@@ -83,17 +110,23 @@ export default function App() {
   const [portraitStep, setPortraitStep] = useState(1);
   const [gestureMode, setGestureMode] = useState<GestureMode>('guia');
 
-  // Foto original + encuadre confirmado (mismo encuadre en pantalla, miniaturas y exportaciones)
+  // Foto original + encuadre confirmados (mismo encuadre en pantalla, miniaturas y exportaciones)
   const [sourcePhoto, setSourcePhoto] = useState<HTMLCanvasElement | null>(null);
   const [sourceUrl, setSourceUrl] = useState<string>('');
-  const [cropConfig, setCropConfig] = useState<CropConfig>({ aspect: 'original', zoom: 1, offsetX: 0, offsetY: 0 });
+  const [cropConfig, setCropConfig] = useState<CropConfig>(DEFAULT_CROP);
+
+  // M2: estado provisional separado del modal de encuadre (cancelar descarta sin tocar lo confirmado)
   const [cropModalOpen, setCropModalOpen] = useState(false);
+  const [draftSourcePhoto, setDraftSourcePhoto] = useState<HTMLCanvasElement | null>(null);
+  const [draftSourceUrl, setDraftSourceUrl] = useState<string>('');
+  const [draftCropConfig, setDraftCropConfig] = useState<CropConfig>(DEFAULT_CROP);
 
   const [photo, setPhoto] = useState<HTMLCanvasElement | null>(null);
   const [photoUrl, setPhotoUrl] = useState<string>('');
   const [detections, setDetections] = useState<Detection[]>([]);
   const [faceIdx, setFaceIdx] = useState(0);
   const [pose, setPose] = useState<Pose | null>(null);
+  const [committedPose, setCommittedPose] = useState<Pose | null>(null);
   const [basePose, setBasePose] = useState<Pose | null>(null);
 
   // Ajustes clásicos («Construcción Loomis»)
@@ -109,7 +142,7 @@ export default function App() {
   const [showConstruction, setShowConstruction] = useState<boolean | null>(null);
   const [showEraseHints, setShowEraseHints] = useState(false);
   const [showThirds, setShowThirds] = useState(true);
-  const [comparePhoto, setComparePhoto] = useState(false); // empieza oculta en modo práctica
+  const [comparePhoto, setComparePhoto] = useState(false);
   const [compareAlpha, setCompareAlpha] = useState(0.45);
   const [silhouette, setSilhouette] = useState<SilhouetteSettings>(DEFAULT_SILHOUETTE);
 
@@ -125,6 +158,18 @@ export default function App() {
   const scrollCanvasRefs = useRef<(HTMLCanvasElement | null)[]>([]);
   const scrollCardRefs = useRef<(HTMLElement | null)[]>([]);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const modalDialogRef = useRef<HTMLDivElement>(null);
+  const confirmCropBtnRef = useRef<HTMLButtonElement>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+
+  const poseRef = useRef<Pose | null>(null);
+  const portraitStepRef = useRef(portraitStep);
+  const programmaticScrollUntilRef = useRef(0);
+  const urlsRef = useRef({ photoUrl: '', sourceUrl: '', draftSourceUrl: '' });
+
+  useEffect(() => { poseRef.current = pose; }, [pose]);
+  useEffect(() => { portraitStepRef.current = portraitStep; }, [portraitStep]);
+  useEffect(() => { urlsRef.current = { photoUrl, sourceUrl, draftSourceUrl }; }, [photoUrl, sourceUrl, draftSourceUrl]);
 
   const step = tour === 'loomis' ? loomisStep : portraitStep;
   const setStep = useCallback(
@@ -134,6 +179,16 @@ export default function App() {
     },
     [tour]
   );
+
+  // Revocar Object URLs al desmontar
+  useEffect(() => {
+    return () => {
+      const u = urlsRef.current;
+      safeRevoke(u.photoUrl);
+      safeRevoke(u.sourceUrl);
+      safeRevoke(u.draftSourceUrl);
+    };
+  }, []);
 
   // Ocultar mensaje de estado tras unos segundos
   useEffect(() => {
@@ -145,14 +200,16 @@ export default function App() {
   // Precargar el modelo MediaPipe en segundo plano
   useEffect(() => { getLandmarker().catch(() => {}); }, []);
 
-  // Evitar zoom de página de Safari con gestos
+  // Evitar zoom de página de Safari con gestos dentro del escenario
   useEffect(() => {
+    const st = stageRef.current;
+    if (!st) return;
     const prevent = (e: Event) => e.preventDefault();
-    document.addEventListener('gesturestart', prevent);
-    document.addEventListener('gesturechange', prevent);
+    st.addEventListener('gesturestart', prevent);
+    st.addEventListener('gesturechange', prevent);
     return () => {
-      document.removeEventListener('gesturestart', prevent);
-      document.removeEventListener('gesturechange', prevent);
+      st.removeEventListener('gesturestart', prevent);
+      st.removeEventListener('gesturechange', prevent);
     };
   }, []);
 
@@ -182,55 +239,70 @@ export default function App() {
   const switchTour = (next: Tour) => {
     setTour(next);
     if (next === 'retrato') {
-      setGestureMode('vista'); // permite ampliar/mover sin mover las guías por accidente
+      setGestureMode('vista');
     }
     requestAnimationFrame(() => fitView());
   };
 
-  // Procesar un encuadre confirmado (detecta caras y reinicia datos dependientes del sujeto)
-  const applyCroppedCanvas = useCallback(async (cropped: HTMLCanvasElement) => {
+  // M12: procesar un encuadre confirmado y publicar imagen + geometría de forma atómica
+  const applyCroppedCanvas = useCallback(async (cropped: HTMLCanvasElement, reuseUrl?: string) => {
     setBusy(true);
-    setSilhouette(DEFAULT_SILHOUETTE);
-    setComparePhoto(false);
-    setShowConstruction(null);
-    setOnlyNew(false);
-    setLoomisStep(1);
-    setPortraitStep(1);
-
-    setPhoto(cropped);
-    setPhotoUrl(cropped.toDataURL('image/jpeg', 0.92));
     setStatus('Buscando la cara…');
 
-    await new Promise((r) => setTimeout(r, 30));
-    requestAnimationFrame(() => fitView(cropped));
-
-    let dets: Detection[] = [];
+    let nextPhotoUrl = '';
     try {
-      dets = await detectFaces(cropped);
+      nextPhotoUrl = reuseUrl ?? (await canvasToObjectUrl(cropped, 0.92));
+
+      let dets: Detection[] = [];
+      let detectFailed = false;
+      try {
+        dets = await detectFaces(cropped);
+      } catch (e) {
+        console.error(e);
+        detectFailed = true;
+      }
+
+      const nextPose = dets.length ? { ...dets[0].pose } : defaultPose(cropped.width, cropped.height);
+      const nextBasePose = dets.length ? { ...dets[0].pose } : null;
+
+      // Publicación atómica: sin estados intermedios entre foto nueva y geometría anterior
+      const prevPhotoUrl = urlsRef.current.photoUrl;
+      setSilhouette(DEFAULT_SILHOUETTE);
+      setComparePhoto(false);
+      setShowConstruction(null);
+      setOnlyNew(false);
+      setLoomisStep(1);
+      setPortraitStep(1);
+      setPhoto(cropped);
+      setPhotoUrl(nextPhotoUrl);
+      setDetections(dets);
+      setFaceIdx(0);
+      setPose(nextPose);
+      setCommittedPose(nextPose);
+      setBasePose(nextBasePose);
+
+      safeRevoke(prevPhotoUrl, [nextPhotoUrl, urlsRef.current.sourceUrl, urlsRef.current.draftSourceUrl]);
+
+      if (detectFailed) {
+        setStatus('No se pudo cargar el detector de caras. Coloca la guía a mano en «Ajuste».');
+      } else if (dets.length > 1) {
+        setStatus('Encontré ' + dets.length + ' caras. Uso la más grande (puedes cambiarla en Ajuste).');
+      } else if (dets.length === 1) {
+        setStatus('Cara encontrada. Ya puedes practicar o ajustar la guía.');
+      } else {
+        setStatus('No encontré ninguna cara. Ajusta la esfera y el giro a mano en «Ajuste».');
+      }
+
+      requestAnimationFrame(() => fitView(cropped));
     } catch (e) {
-      console.error(e);
-      setStatus('No se pudo cargar el detector de caras. Coloca la guía a mano.');
+      if (nextPhotoUrl && nextPhotoUrl !== reuseUrl) safeRevoke(nextPhotoUrl);
+      setStatus('Error al preparar la foto: ' + (e instanceof Error ? e.message : String(e)));
+    } finally {
+      setBusy(false);
     }
-    setDetections(dets);
-    setFaceIdx(0);
-    if (dets.length) {
-      setPose({ ...dets[0].pose });
-      setBasePose({ ...dets[0].pose });
-      setStatus(
-        dets.length > 1
-          ? 'Encontré ' + dets.length + ' caras. Uso la más grande (puedes cambiarla en Ajuste).'
-          : 'Cara encontrada. Ya puedes practicar o ajustar la guía.'
-      );
-    } else {
-      const dp = defaultPose(cropped.width, cropped.height);
-      setPose(dp);
-      setBasePose(null);
-      setStatus('No encontré ninguna cara. Ajusta la esfera y el giro a mano en «Ajuste».');
-    }
-    setBusy(false);
   }, [fitView]);
 
-  // Cargar una foto nueva (permite confirmar encuadre antes de empezar)
+  // Cargar una foto nueva (M2: usa estado provisional en el modal; M12: revoca ObjectURL en finally)
   const loadImage = useCallback(async (src: string, revoke = false, targetTour?: Tour, autoConfirm = false) => {
     setBusy(true);
     setStatus('Cargando foto…');
@@ -246,38 +318,120 @@ export default function App() {
       const c = document.createElement('canvas');
       c.width = Math.round(img.naturalWidth * k);
       c.height = Math.round(img.naturalHeight * k);
-      c.getContext('2d')!.drawImage(img, 0, 0, c.width, c.height);
-      if (revoke) URL.revokeObjectURL(src);
+      const ctx = c.getContext('2d');
+      if (!ctx) throw new Error('No se pudo crear el lienzo para la foto');
+      ctx.drawImage(img, 0, 0, c.width, c.height);
 
-      const defaultCfg: CropConfig = { aspect: 'original', zoom: 1, offsetX: 0, offsetY: 0 };
-      setSourcePhoto(c);
-      setSourceUrl(c.toDataURL('image/jpeg', 0.9));
-      setCropConfig(defaultCfg);
+      const newSourceUrl = await canvasToObjectUrl(c, 0.92);
+
       if (targetTour) {
         setTour(targetTour);
         if (targetTour === 'retrato') setGestureMode('vista');
       }
 
       if (autoConfirm) {
+        const prevSourceUrl = urlsRef.current.sourceUrl;
+        setSourcePhoto(c);
+        setSourceUrl(newSourceUrl);
+        setCropConfig(DEFAULT_CROP);
         setCropModalOpen(false);
-        await applyCroppedCanvas(c);
+        safeRevoke(prevSourceUrl, [newSourceUrl, urlsRef.current.photoUrl]);
+        await applyCroppedCanvas(c, newSourceUrl);
       } else {
+        const prevDraftUrl = urlsRef.current.draftSourceUrl;
+        prevFocusRef.current = document.activeElement as HTMLElement | null;
+        setDraftSourcePhoto(c);
+        setDraftSourceUrl(newSourceUrl);
+        setDraftCropConfig(DEFAULT_CROP);
         setCropModalOpen(true);
+        safeRevoke(prevDraftUrl, [urlsRef.current.sourceUrl, urlsRef.current.photoUrl]);
         setStatus('Confirma el encuadre antes de empezar.');
         setBusy(false);
       }
     } catch (e) {
-      setStatus((e as Error).message);
+      setStatus(e instanceof Error ? e.message : 'No se pudo abrir la imagen');
       setBusy(false);
+    } finally {
+      if (revoke) URL.revokeObjectURL(src);
     }
   }, [applyCroppedCanvas]);
 
-  const confirmCrop = async () => {
+  const openCropModal = () => {
     if (!sourcePhoto) return;
-    setCropModalOpen(false);
-    const cropped = cropCanvas(sourcePhoto, cropConfig);
-    await applyCroppedCanvas(cropped);
+    prevFocusRef.current = document.activeElement as HTMLElement | null;
+    setDraftSourcePhoto(sourcePhoto);
+    setDraftSourceUrl(sourceUrl);
+    setDraftCropConfig({ ...cropConfig });
+    setCropModalOpen(true);
   };
+
+  const cancelCrop = useCallback(() => {
+    const discardedDraftUrl = urlsRef.current.draftSourceUrl;
+    setCropModalOpen(false);
+    setDraftSourcePhoto(null);
+    setDraftSourceUrl('');
+    safeRevoke(discardedDraftUrl, [urlsRef.current.sourceUrl, urlsRef.current.photoUrl]);
+    requestAnimationFrame(() => prevFocusRef.current?.focus());
+  }, []);
+
+  const confirmCrop = async () => {
+    if (!draftSourcePhoto) return;
+    setCropModalOpen(false);
+    try {
+      const committedSource = draftSourcePhoto;
+      const committedUrl = draftSourceUrl;
+      const committedCfg = { ...draftCropConfig };
+      const prevSourceUrl = urlsRef.current.sourceUrl;
+
+      setSourcePhoto(committedSource);
+      setSourceUrl(committedUrl);
+      setCropConfig(committedCfg);
+      setDraftSourcePhoto(null);
+      setDraftSourceUrl('');
+      safeRevoke(prevSourceUrl, [committedUrl, urlsRef.current.photoUrl]);
+
+      const cropped = cropCanvas(committedSource, committedCfg);
+      const reuseUrl = cropped === committedSource ? committedUrl : undefined;
+      await applyCroppedCanvas(cropped, reuseUrl);
+      requestAnimationFrame(() => prevFocusRef.current?.focus());
+    } catch (e) {
+      setStatus('Error al aplicar el encuadre: ' + (e instanceof Error ? e.message : String(e)));
+      setBusy(false);
+    }
+  };
+
+  // B3: gestión de foco y tecla Escape en el modal de encuadre
+  useEffect(() => {
+    if (!cropModalOpen) return;
+    const t = requestAnimationFrame(() => confirmCropBtnRef.current?.focus());
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && photo) {
+        e.preventDefault();
+        cancelCrop();
+        return;
+      }
+      if (e.key === 'Tab' && modalDialogRef.current) {
+        const focusables = modalDialogRef.current.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        );
+        if (!focusables.length) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      cancelAnimationFrame(t);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [cropModalOpen, photo, cancelCrop]);
 
   const onFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
@@ -285,27 +439,32 @@ export default function App() {
     e.target.value = '';
   };
 
-  // Modelo único de retrato por referencia (reutiliza análisis en caché al navegar)
+  // A3 & M4: análisis en dos fases, ejecutado SOLO en «Retrato guiado» e invalidado por TODOS los parámetros geométricos
   const rawLandmarks = detections[faceIdx]?.landmarks ?? null;
 
-  const poseBucket = pose
-    ? [Math.round(pose.cx / 4), Math.round(pose.cy / 4), Math.round(pose.scale / 4), Math.round(pose.roll / 3)].join(':')
-    : '';
+  const baseImageData = useMemo(() => {
+    if (tour !== 'retrato' || !photo) return null;
+    return extractBaseImageData(photo);
+  }, [tour, photo]);
+
+  const analysisPose = committedPose ?? pose;
 
   const portraitAnalysis = useMemo(() => {
-    if (!photo || !pose) return null;
-    void poseBucket;
-    const feats = buildFeatureGeometry(photo.width, photo.height, pose, basePose, rawLandmarks);
-    return analyzePortraitImage(photo, pose, feats, silhouette);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [photo, faceIdx, poseBucket, basePose, rawLandmarks, silhouette.threshold, silhouette.expand]);
+    if (tour !== 'retrato' || !photo || !baseImageData || !analysisPose) return null;
+    const feats = buildFeatureGeometry(photo.width, photo.height, analysisPose, basePose, rawLandmarks);
+    return analyzePortraitFromBase(baseImageData, analysisPose, feats, {
+      ...DEFAULT_SILHOUETTE,
+      threshold: silhouette.threshold,
+      expand: silhouette.expand,
+    });
+  }, [tour, photo, baseImageData, analysisPose, basePose, rawLandmarks, silhouette.threshold, silhouette.expand]);
 
   const portraitModel: PortraitModel | null = useMemo(() => {
-    if (!photo || !pose || !portraitAnalysis) return null;
+    if (tour !== 'retrato' || !photo || !pose || !portraitAnalysis) return null;
     return buildPortraitModel(photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis);
-  }, [photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis]);
+  }, [tour, photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis]);
 
-  // ---------------------------------------------------------------- dibujar lienzo principal
+  // ---------------------------------------------------------------- dibujar lienzo principal (efectos separados: A1 & M4)
   const drawOpts = useMemo(() => ({ color, accent: ACCENT, showHidden, showLabels }), [color, showHidden, showLabels]);
 
   const effectiveShowConstruction = useMemo(() => {
@@ -314,7 +473,9 @@ export default function App() {
     return !spec.hideGuidesByDefault;
   }, [showConstruction, portraitStep]);
 
+  // Efecto exclusivo para «Construcción Loomis» (depende de view.z para grosor de línea constante)
   useEffect(() => {
+    if (tour !== 'loomis') return;
     const c = guideRef.current;
     if (!c || !photo || !pose) return;
     c.width = photo.width;
@@ -322,39 +483,64 @@ export default function App() {
     const ctx = c.getContext('2d')!;
     ctx.clearRect(0, 0, c.width, c.height);
 
-    if (tour === 'loomis') {
-      drawGuides(ctx, pose, {
-        ...drawOpts,
-        upTo: loomisStep,
-        highlight: loomisStep < 9 ? loomisStep : undefined,
-        baseWidth: 2.2 / Math.max(0.2, view.z),
-        fontPx: 14 / Math.max(0.2, view.z),
-      });
-      if (DEBUG && rawLandmarks) {
-        ctx.fillStyle = '#00e676';
-        for (const p of rawLandmarks) {
-          ctx.beginPath();
-          ctx.arc(p.x * c.width, p.y * c.height, 1.6 / Math.max(0.2, view.z), 0, 7);
-          ctx.fill();
-        }
+    drawGuides(ctx, pose, {
+      ...drawOpts,
+      upTo: loomisStep,
+      highlight: loomisStep < 9 ? loomisStep : undefined,
+      baseWidth: 2.2 / Math.max(0.2, view.z),
+      fontPx: 14 / Math.max(0.2, view.z),
+    });
+    if (DEBUG && rawLandmarks) {
+      ctx.fillStyle = '#00e676';
+      for (const p of rawLandmarks) {
+        ctx.beginPath();
+        ctx.arc(p.x * c.width, p.y * c.height, 1.6 / Math.max(0.2, view.z), 0, 7);
+        ctx.fill();
       }
-    } else if (portraitModel) {
-      drawPortraitStep(ctx, portraitModel, {
-        step: portraitStep,
-        onlyNew,
-        showConstruction: effectiveShowConstruction,
-        showEraseHints,
-        showThirds,
-        transparentBg: comparePhoto,
-      });
     }
+  }, [tour, photo, pose, loomisStep, drawOpts, view.z, rawLandmarks]);
 
-    // Exponer estado de inspección para verificación automatizada
+  // Efecto exclusivo para «Retrato guiado» (A1: incluye portraitView; M4: no depende de view.z)
+  useEffect(() => {
+    if (tour !== 'retrato' || portraitView !== 'pasos') return;
+    const c = guideRef.current;
+    if (!c || !photo || !portraitModel) return;
+    c.width = photo.width;
+    c.height = photo.height;
+    const ctx = c.getContext('2d')!;
+    ctx.clearRect(0, 0, c.width, c.height);
+
+    drawPortraitStep(ctx, portraitModel, {
+      step: portraitStep,
+      onlyNew,
+      showConstruction: effectiveShowConstruction,
+      showEraseHints,
+      showThirds,
+      transparentBg: comparePhoto,
+    });
+  }, [
+    tour,
+    portraitView,
+    photo,
+    portraitModel,
+    portraitStep,
+    onlyNew,
+    effectiveShowConstruction,
+    showEraseHints,
+    showThirds,
+    comparePhoto,
+  ]);
+
+  // B4: restringir telemetría global a DEV o modo DEBUG
+  useEffect(() => {
+    if (!import.meta.env.DEV && !DEBUG) return;
+    if (!photo || !pose) return;
     (window as unknown as Record<string, unknown>).__loomis = {
       tour,
       step,
       loomisStep,
       portraitStep,
+      portraitView,
       pose,
       basePose,
       detections: detections.map((d) => d.pose),
@@ -363,25 +549,7 @@ export default function App() {
       hasHair: portraitModel?.analysis.hasHair ?? false,
       canvasSize: { w: photo.width, h: photo.height },
     };
-  }, [
-    photo,
-    pose,
-    basePose,
-    tour,
-    step,
-    loomisStep,
-    portraitStep,
-    drawOpts,
-    view.z,
-    detections,
-    rawLandmarks,
-    portraitModel,
-    onlyNew,
-    effectiveShowConstruction,
-    showEraseHints,
-    showThirds,
-    comparePhoto,
-  ]);
+  }, [photo, pose, basePose, tour, step, loomisStep, portraitStep, portraitView, detections, rawLandmarks, portraitModel]);
 
   // Miniaturas (usan el mismo encuadre; resolución compacta 120px para ahorrar memoria en iPad)
   useEffect(() => {
@@ -459,24 +627,59 @@ export default function App() {
     return () => { cancelled = true; };
   }, [tour, portraitView, photo, portraitModel, onlyNew, showConstruction, showEraseHints, showThirds, comparePhoto]);
 
-  // Sincronizar paso activo al desplazarse en modo «Desplazar»
+  // A6: restaurar paso guardado al montar «Desplazar» y rastrear TODAS las tarjetas en un mapa persistente
   useEffect(() => {
     if (tour !== 'retrato' || portraitView !== 'desplazar') return;
     const root = scrollContainerRef.current;
-    if (!root || typeof IntersectionObserver === 'undefined') return;
+    if (!root) return;
+
+    // Restaurar scroll al paso activo guardado sin que el observador inicial lo pise con el paso 1
+    const savedStep = portraitStepRef.current;
+    programmaticScrollUntilRef.current = performance.now() + 450;
+    const targetCard = scrollCardRefs.current[savedStep - 1];
+    if (targetCard) {
+      requestAnimationFrame(() => {
+        targetCard.scrollIntoView({ behavior: 'auto', block: 'center' });
+      });
+    }
+
+    if (typeof IntersectionObserver === 'undefined') return;
+    const ratios = new Map<number, number>();
+
     const io = new IntersectionObserver(
       (entries) => {
-        let bestStep = -1;
-        let bestRatio = 0;
         for (const e of entries) {
-          if (e.isIntersecting && e.intersectionRatio > bestRatio) {
-            const s = Number((e.target as HTMLElement).dataset.step);
-            if (s >= 1 && s <= 9) { bestRatio = e.intersectionRatio; bestStep = s; }
+          const s = Number((e.target as HTMLElement).dataset.step);
+          if (s >= 1 && s <= 9) {
+            ratios.set(s, e.isIntersecting ? e.intersectionRatio : 0);
+          }
+        }
+        if (performance.now() < programmaticScrollUntilRef.current) return;
+
+        const rootRect = root.getBoundingClientRect();
+        const rootCenter = rootRect.top + rootRect.height * 0.5;
+        let bestStep = -1;
+        let bestScore = -Infinity;
+
+        for (const [s, ratio] of ratios.entries()) {
+          if (ratio <= 0.05) continue;
+          const card = scrollCardRefs.current[s - 1];
+          let centerBonus = 0;
+          if (card) {
+            const cr = card.getBoundingClientRect();
+            const cardCenter = cr.top + cr.height * 0.5;
+            const dist = Math.abs(cardCenter - rootCenter) / Math.max(1, rootRect.height);
+            centerBonus = Math.max(0, 1 - dist) * 0.35;
+          }
+          const score = ratio + centerBonus;
+          if (score > bestScore) {
+            bestScore = score;
+            bestStep = s;
           }
         }
         if (bestStep > 0) setPortraitStep(bestStep);
       },
-      { root, threshold: [0.35, 0.6, 0.85] }
+      { root, threshold: [0, 0.2, 0.4, 0.6, 0.8, 1] }
     );
     scrollCardRefs.current.forEach((el) => { if (el) io.observe(el); });
     return () => io.disconnect();
@@ -486,6 +689,7 @@ export default function App() {
     setStep(targetStep);
     setPanelOpen('paso');
     if (tour === 'retrato' && portraitView === 'desplazar') {
+      programmaticScrollUntilRef.current = performance.now() + 650;
       scrollCardRefs.current[targetStep - 1]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   };
@@ -493,6 +697,7 @@ export default function App() {
   // ---------------------------------------------------------------- gestos (separados del recorrido)
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const lastGesture = useRef<{ mid: [number, number]; dist: number; ang: number } | null>(null);
+  const draggingGuideRef = useRef(false);
 
   const gestureInfo = () => {
     const p = [...pointers.current.values()];
@@ -510,6 +715,7 @@ export default function App() {
     (e.target as Element).setPointerCapture?.(e.pointerId);
     pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
     lastGesture.current = gestureInfo();
+    if (gestureMode === 'guia') draggingGuideRef.current = true;
   };
 
   const onPointerMove = (e: React.PointerEvent) => {
@@ -563,6 +769,11 @@ export default function App() {
   const onPointerUp = (e: React.PointerEvent) => {
     pointers.current.delete(e.pointerId);
     lastGesture.current = gestureInfo();
+    // A3: al finalizar el gesto de guía, confirmar la pose exacta para recalcular el análisis
+    if (pointers.current.size === 0 && draggingGuideRef.current) {
+      draggingGuideRef.current = false;
+      if (poseRef.current) setCommittedPose({ ...poseRef.current });
+    }
   };
 
   const onWheel = (e: React.WheelEvent) => {
@@ -571,7 +782,12 @@ export default function App() {
     const mx = e.clientX - st.left, my = e.clientY - st.top;
     const f = Math.exp(-e.deltaY * 0.0015);
     if (gestureMode === 'guia' && !e.ctrlKey) {
-      setPose((p) => (p ? { ...p, scale: clamp(p.scale * f, 10, Math.max(photo.width, photo.height)) } : p));
+      setPose((p) => {
+        if (!p) return p;
+        const next = { ...p, scale: clamp(p.scale * f, 10, Math.max(photo.width, photo.height)) };
+        setCommittedPose(next);
+        return next;
+      });
     } else {
       setView((v) => {
         const z = clamp(v.z * f, 0.05, 20);
@@ -581,7 +797,7 @@ export default function App() {
     }
   };
 
-  // ---------------------------------------------------------------- exportar
+  // ---------------------------------------------------------------- exportar (M12: try/catch con estado claro)
   const classicStyle = { color, showHidden: false };
 
   const doClassicComposite = async () => {
@@ -591,6 +807,8 @@ export default function App() {
       const b = await compositeBlob(photo, pose, loomisStep, photoAlpha, guideAlpha, classicStyle);
       download(b, 'loomis_paso' + loomisStep + '.png');
       setStatus('PNG listo. En el iPad lo encontrarás en Descargas (app Archivos).');
+    } catch (e) {
+      setStatus('No se pudo crear el PNG: ' + (e instanceof Error ? e.message : String(e)));
     } finally { setBusy(false); }
   };
 
@@ -611,14 +829,31 @@ export default function App() {
       const b = await layersZip(photo, pose, classicStyle, (i) => setStatus('Creando capa ' + i + ' de 9…'));
       download(b, 'loomis_capas_procreate.zip');
       setStatus('ZIP clásico listo: la foto y 9 capas PNG del mismo tamaño.');
+    } catch (e) {
+      setStatus('No se pudo crear el ZIP clásico: ' + (e instanceof Error ? e.message : String(e)));
     } finally { setBusy(false); }
   };
 
+  // A3: garantizar modelo exacto antes de exportar
+  const getExactPortraitModel = (): PortraitModel | null => {
+    if (!photo || !pose) return null;
+    if (portraitModel && committedPose === pose) return portraitModel;
+    const base = baseImageData ?? extractBaseImageData(photo);
+    const feats = buildFeatureGeometry(photo.width, photo.height, pose, basePose, rawLandmarks);
+    const exactAnalysis = analyzePortraitFromBase(base, pose, feats, {
+      ...DEFAULT_SILHOUETTE,
+      threshold: silhouette.threshold,
+      expand: silhouette.expand,
+    });
+    return buildPortraitModel(photo, pose, basePose, rawLandmarks, silhouette, exactAnalysis);
+  };
+
   const doPortraitPng = async () => {
-    if (!photo || !portraitModel) return;
+    const exactModel = getExactPortraitModel();
+    if (!photo || !exactModel) return;
     setBusy(true); setStatus('Creando PNG del paso ' + portraitStep + '…');
     try {
-      const b = await portraitStepBlob(photo, portraitModel, {
+      const b = await portraitStepBlob(photo, exactModel, {
         step: portraitStep,
         onlyNew,
         showConstruction: effectiveShowConstruction,
@@ -629,46 +864,64 @@ export default function App() {
       });
       download(b, 'retrato_' + PORTRAIT_STEPS[portraitStep - 1].file + '.png');
       setStatus('PNG del paso ' + portraitStep + ' listo.');
+    } catch (e) {
+      setStatus('No se pudo crear el PNG: ' + (e instanceof Error ? e.message : String(e)));
     } finally { setBusy(false); }
   };
 
   const doPortraitZip = async () => {
-    if (!photo || !portraitModel) return;
+    const exactModel = getExactPortraitModel();
+    if (!photo || !exactModel) return;
     setBusy(true);
     try {
       const b = await portraitProcreateZip(
         photo,
-        portraitModel,
+        exactModel,
         { showThirds },
         (i, total) => setStatus('Preparando capa ' + i + ' de ' + total + '…')
       );
       download(b, 'retrato_guiado_procreate.zip');
       setStatus('ZIP de Retrato guiado listo: referencia, capas auxiliares, capas de dibujo y guía.');
+    } catch (e) {
+      setStatus('No se pudo crear el ZIP para Procreate: ' + (e instanceof Error ? e.message : String(e)));
     } finally { setBusy(false); }
   };
 
   const autoFit = () => {
     if (detections[faceIdx]) {
-      setPose({ ...detections[faceIdx].pose });
-      setBasePose({ ...detections[faceIdx].pose });
+      const next = { ...detections[faceIdx].pose };
+      setPose(next);
+      setCommittedPose(next);
+      setBasePose(next);
     } else if (photo) {
-      setPose(defaultPose(photo.width, photo.height));
+      const next = defaultPose(photo.width, photo.height);
+      setPose(next);
+      setCommittedPose(next);
     }
   };
 
   const nextFace = () => {
     if (detections.length < 2) return;
     const i = (faceIdx + 1) % detections.length;
+    const next = { ...detections[i].pose };
     setSilhouette(DEFAULT_SILHOUETTE);
     setFaceIdx(i);
-    setPose({ ...detections[i].pose });
-    setBasePose({ ...detections[i].pose });
+    setPose(next);
+    setCommittedPose(next);
+    setBasePose(next);
     setStatus('Cambiado a cara ' + (i + 1) + ' de ' + detections.length + '.');
+    // M3: reencuadrar la vista para no dejar fuera al nuevo sujeto si había zoom
+    requestAnimationFrame(() => fitView());
   };
 
   const updPose = (k: keyof Pose) => (e: React.ChangeEvent<HTMLInputElement>) => {
     const v = parseFloat(e.target.value);
-    setPose((p) => (p ? { ...p, [k]: v } : p));
+    setPose((p) => {
+      if (!p) return p;
+      const next = { ...p, [k]: v };
+      setCommittedPose(next);
+      return next;
+    });
   };
 
   const classicSp = STEPS[loomisStep - 1];
@@ -681,7 +934,7 @@ export default function App() {
       })
     : null;
 
-  const cropPreviewRect = sourcePhoto ? computeCropRect(sourcePhoto.width, sourcePhoto.height, cropConfig) : null;
+  const cropPreviewRect = draftSourcePhoto ? computeCropRect(draftSourcePhoto.width, draftSourcePhoto.height, draftCropConfig) : null;
 
   return (
     <div className="app">
@@ -720,7 +973,7 @@ export default function App() {
 
         <div className="top-actions">
           {sourcePhoto && (
-            <button className="btn ghost-sm" onClick={() => setCropModalOpen(true)} disabled={busy} data-testid="reopen-crop">
+            <button className="btn ghost-sm" onClick={openCropModal} disabled={busy} data-testid="reopen-crop">
               Encuadre
             </button>
           )}
@@ -801,7 +1054,7 @@ export default function App() {
                       <span className="badge">{ps.step}</span>
                       <strong>{ps.title}</strong>
                     </header>
-                    <div className="scroll-canvas-wrap">
+                    <div className="scroll-canvas-wrap" style={{ aspectRatio: photo.width + ' / ' + photo.height }}>
                       {comparePhoto && <img src={photoUrl} alt="" style={{ opacity: compareAlpha }} />}
                       <canvas ref={(el) => { scrollCanvasRefs.current[idx] = el; }} />
                     </div>
@@ -818,6 +1071,7 @@ export default function App() {
                 <>
                   <button
                     className={portraitView === 'pasos' ? 'on' : ''}
+                    aria-pressed={portraitView === 'pasos'}
                     onClick={() => setPortraitView('pasos')}
                     data-testid="view-pasos"
                   >
@@ -825,6 +1079,7 @@ export default function App() {
                   </button>
                   <button
                     className={portraitView === 'desplazar' ? 'on' : ''}
+                    aria-pressed={portraitView === 'desplazar'}
                     onClick={() => setPortraitView('desplazar')}
                     data-testid="view-desplazar"
                   >
@@ -835,10 +1090,20 @@ export default function App() {
               )}
               {!(tour === 'retrato' && portraitView === 'desplazar') && (
                 <>
-                  <button className={gestureMode === 'vista' ? 'on' : ''} onClick={() => setGestureMode('vista')} data-testid="gesture-vista">
+                  <button
+                    className={gestureMode === 'vista' ? 'on' : ''}
+                    aria-pressed={gestureMode === 'vista'}
+                    onClick={() => setGestureMode('vista')}
+                    data-testid="gesture-vista"
+                  >
                     Zoom / mover
                   </button>
-                  <button className={gestureMode === 'guia' ? 'on' : ''} onClick={() => setGestureMode('guia')} data-testid="gesture-guia">
+                  <button
+                    className={gestureMode === 'guia' ? 'on' : ''}
+                    aria-pressed={gestureMode === 'guia'}
+                    onClick={() => setGestureMode('guia')}
+                    data-testid="gesture-guia"
+                  >
                     Mover guía
                   </button>
                   <button onClick={() => fitView()}>Centrar</button>
@@ -847,15 +1112,15 @@ export default function App() {
             </div>
           )}
 
-          {status && <div className="status" data-testid="status">{status}</div>}
+          {status && <div className="status" role="status" aria-live="polite" data-testid="status">{status}</div>}
         </div>
 
         {photo && pose && (
           <aside className="panel">
-            <nav className="tabs">
-              <button className={panelOpen === 'paso' ? 'on' : ''} onClick={() => setPanelOpen('paso')}>Pasos</button>
-              <button className={panelOpen === 'ajuste' ? 'on' : ''} onClick={() => setPanelOpen('ajuste')}>Ajuste</button>
-              <button className={panelOpen === 'exportar' ? 'on' : ''} onClick={() => setPanelOpen('exportar')}>Exportar</button>
+            <nav className="tabs" role="tablist" aria-label="Panel lateral">
+              <button role="tab" aria-selected={panelOpen === 'paso'} className={panelOpen === 'paso' ? 'on' : ''} onClick={() => setPanelOpen('paso')}>Pasos</button>
+              <button role="tab" aria-selected={panelOpen === 'ajuste'} className={panelOpen === 'ajuste' ? 'on' : ''} onClick={() => setPanelOpen('ajuste')}>Ajuste</button>
+              <button role="tab" aria-selected={panelOpen === 'exportar'} className={panelOpen === 'exportar' ? 'on' : ''} onClick={() => setPanelOpen('exportar')}>Exportar</button>
             </nav>
 
             {panelOpen === 'paso' && tour === 'loomis' && (
@@ -883,6 +1148,7 @@ export default function App() {
                 <div className="practice-chips">
                   <button
                     className={'chip' + (onlyNew ? ' on' : '')}
+                    aria-pressed={onlyNew}
                     onClick={() => setOnlyNew((v) => !v)}
                     data-testid="toggle-only-new"
                   >
@@ -890,6 +1156,9 @@ export default function App() {
                   </button>
                   <button
                     className={'chip' + (effectiveShowConstruction ? ' on' : '')}
+                    aria-pressed={effectiveShowConstruction}
+                    disabled={portraitStep === 1}
+                    title={portraitStep === 1 ? 'En el paso 1 no hay guías anteriores que ocultar' : undefined}
                     onClick={() => setShowConstruction(!effectiveShowConstruction)}
                     data-testid="toggle-construction"
                   >
@@ -897,6 +1166,7 @@ export default function App() {
                   </button>
                   <button
                     className={'chip' + (comparePhoto ? ' on' : '')}
+                    aria-pressed={comparePhoto}
                     onClick={() => setComparePhoto((v) => !v)}
                     data-testid="toggle-compare"
                   >
@@ -905,6 +1175,7 @@ export default function App() {
                   {(portraitStep === 3 || portraitStep === 4) && (
                     <button
                       className={'chip' + (showThirds ? ' on' : '')}
+                      aria-pressed={showThirds}
                       onClick={() => setShowThirds((v) => !v)}
                       data-testid="toggle-thirds"
                     >
@@ -914,6 +1185,7 @@ export default function App() {
                   {portraitStep >= 6 && (
                     <button
                       className={'chip' + (showEraseHints ? ' on' : '')}
+                      aria-pressed={showEraseHints}
                       onClick={() => setShowEraseHints((v) => !v)}
                       data-testid="toggle-erase"
                     >
@@ -997,7 +1269,7 @@ export default function App() {
                     <div className="colors">
                       <span>Color</span>
                       {COLORS.map((c) => (
-                        <button key={c.value} className={'swatch ' + (color === c.value ? 'on' : '')} style={{ background: c.value }} onClick={() => setColor(c.value)} aria-label={c.name} />
+                        <button key={c.value} className={'swatch ' + (color === c.value ? 'on' : '')} aria-pressed={color === c.value} style={{ background: c.value }} onClick={() => setColor(c.value)} aria-label={c.name} />
                       ))}
                     </div>
                     <label className="check"><input type="checkbox" checked={showHidden} onChange={(e) => setShowHidden(e.target.checked)} /> Mostrar líneas del lado oculto</label>
@@ -1026,10 +1298,10 @@ export default function App() {
                       digits={2}
                     />
                     <div className="zone-checks">
-                      <label className="check"><input type="checkbox" checked={silhouette.showHair} onChange={(e) => setSilhouette((s) => ({ ...s, showHair: e.target.checked }))} /> Cabello</label>
-                      <label className="check"><input type="checkbox" checked={silhouette.showEars} onChange={(e) => setSilhouette((s) => ({ ...s, showEars: e.target.checked }))} /> Orejas</label>
-                      <label className="check"><input type="checkbox" checked={silhouette.showNeck} onChange={(e) => setSilhouette((s) => ({ ...s, showNeck: e.target.checked }))} /> Cuello</label>
-                      <label className="check"><input type="checkbox" checked={silhouette.showShoulders} onChange={(e) => setSilhouette((s) => ({ ...s, showShoulders: e.target.checked }))} /> Hombros / ropa</label>
+                      <label className="check"><input type="checkbox" data-testid="zone-hair" checked={silhouette.showHair} onChange={(e) => setSilhouette((s) => ({ ...s, showHair: e.target.checked }))} /> Cabello</label>
+                      <label className="check"><input type="checkbox" data-testid="zone-ears" checked={silhouette.showEars} onChange={(e) => setSilhouette((s) => ({ ...s, showEars: e.target.checked }))} /> Orejas</label>
+                      <label className="check"><input type="checkbox" data-testid="zone-neck" checked={silhouette.showNeck} onChange={(e) => setSilhouette((s) => ({ ...s, showNeck: e.target.checked }))} /> Cuello</label>
+                      <label className="check"><input type="checkbox" data-testid="zone-shoulders" checked={silhouette.showShoulders} onChange={(e) => setSilhouette((s) => ({ ...s, showShoulders: e.target.checked }))} /> Hombros / ropa</label>
                     </div>
                   </>
                 )}
@@ -1078,7 +1350,7 @@ export default function App() {
                   <ol>
                     <li>Importa <code>00_foto_referencia.jpg</code> para fijar el tamaño exacto ({photo.width}×{photo.height} px).</li>
                     <li>Inserta las capas 01 a 09 encima; todas encajan al píxel.</li>
-                    <li>Al llegar a la línea limpia (paso 6), apaga <code>01_aux</code> a <code>04_aux</code>: tus rasgos quedan intactos sin las guías.</li>
+                    <li>Al llegar a la línea limpia (paso 6), apaga <code>01_aux</code> a <code>04_aux</code>; en el acabado final apaga también <code>07_sombra_mapa_3_valores.png</code> para obtener el mismo resultado que <code>10_acabado_final_sobre_blanco.png</code>.</li>
                   </ol>
                 </details>
               </section>
@@ -1088,6 +1360,8 @@ export default function App() {
               {(tour === 'loomis' ? STEPS : PORTRAIT_STEPS).map((s, i) => (
                 <button
                   key={i}
+                  role="tab"
+                  aria-selected={step === i + 1}
                   className={'thumb ' + (step === i + 1 ? 'on' : '')}
                   onClick={() => jumpToStep(i + 1)}
                   title={s.title}
@@ -1102,21 +1376,21 @@ export default function App() {
         )}
       </main>
 
-      {cropModalOpen && sourcePhoto && cropPreviewRect && (
+      {cropModalOpen && draftSourcePhoto && cropPreviewRect && (
         <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Confirmar encuadre" data-testid="crop-modal">
-          <div className="crop-dialog">
+          <div className="crop-dialog" ref={modalDialogRef}>
             <h2>Confirmar encuadre</h2>
             <p className="hint">Este mismo encuadre se usará en pantalla, miniaturas y exportaciones a Procreate.</p>
             <div className="crop-preview">
               <div className="crop-img-wrap">
-                <img src={sourceUrl} alt="Vista previa del encuadre" />
+                <img src={draftSourceUrl} alt="Vista previa del encuadre" />
                 <div
                   className="crop-box"
                   style={{
-                    left: (cropPreviewRect.x / sourcePhoto.width) * 100 + '%',
-                    top: (cropPreviewRect.y / sourcePhoto.height) * 100 + '%',
-                    width: (cropPreviewRect.w / sourcePhoto.width) * 100 + '%',
-                    height: (cropPreviewRect.h / sourcePhoto.height) * 100 + '%',
+                    left: (cropPreviewRect.x / draftSourcePhoto.width) * 100 + '%',
+                    top: (cropPreviewRect.y / draftSourcePhoto.height) * 100 + '%',
+                    width: (cropPreviewRect.w / draftSourcePhoto.width) * 100 + '%',
+                    height: (cropPreviewRect.h / draftSourcePhoto.height) * 100 + '%',
                   }}
                 />
               </div>
@@ -1125,19 +1399,20 @@ export default function App() {
               {(['original', '3:4', '4:5', '1:1'] as CropAspect[]).map((asp) => (
                 <button
                   key={asp}
-                  className={'chip' + (cropConfig.aspect === asp ? ' on' : '')}
-                  onClick={() => setCropConfig((c) => ({ ...c, aspect: asp }))}
+                  className={'chip' + (draftCropConfig.aspect === asp ? ' on' : '')}
+                  aria-pressed={draftCropConfig.aspect === asp}
+                  onClick={() => setDraftCropConfig((c) => ({ ...c, aspect: asp }))}
                 >
                   {asp === 'original' ? 'Original' : asp}
                 </button>
               ))}
             </div>
-            <Slider label="Acercar encuadre" min={1} max={2.2} step={0.05} value={cropConfig.zoom} onChange={(e) => setCropConfig((c) => ({ ...c, zoom: parseFloat(e.target.value) }))} unit="×" digits={2} />
-            <Slider label="Mover horizontal" min={-1} max={1} step={0.05} value={cropConfig.offsetX} onChange={(e) => setCropConfig((c) => ({ ...c, offsetX: parseFloat(e.target.value) }))} digits={2} />
-            <Slider label="Mover vertical" min={-1} max={1} step={0.05} value={cropConfig.offsetY} onChange={(e) => setCropConfig((c) => ({ ...c, offsetY: parseFloat(e.target.value) }))} digits={2} />
+            <Slider label="Acercar encuadre" min={1} max={2.2} step={0.05} value={draftCropConfig.zoom} onChange={(e) => setDraftCropConfig((c) => ({ ...c, zoom: parseFloat(e.target.value) }))} unit="×" digits={2} />
+            <Slider label="Mover horizontal" min={-1} max={1} step={0.05} value={draftCropConfig.offsetX} onChange={(e) => setDraftCropConfig((c) => ({ ...c, offsetX: parseFloat(e.target.value) }))} digits={2} />
+            <Slider label="Mover vertical" min={-1} max={1} step={0.05} value={draftCropConfig.offsetY} onChange={(e) => setDraftCropConfig((c) => ({ ...c, offsetY: parseFloat(e.target.value) }))} digits={2} />
             <div className="row-buttons">
-              {photo && <button className="btn" onClick={() => setCropModalOpen(false)}>Cancelar</button>}
-              <button className="btn primary" onClick={confirmCrop} data-testid="confirm-crop">Confirmar encuadre</button>
+              {photo && <button className="btn" onClick={cancelCrop} data-testid="cancel-crop">Cancelar</button>}
+              <button className="btn primary" ref={confirmCropBtnRef} onClick={confirmCrop} data-testid="confirm-crop">Confirmar encuadre</button>
             </div>
           </div>
         </div>

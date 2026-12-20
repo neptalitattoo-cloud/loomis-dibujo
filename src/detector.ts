@@ -37,10 +37,12 @@ export async function detectFaces(canvas: HTMLCanvasElement): Promise<Detection[
     return { pose: fitPose(lm, W, H, m ? Array.from(m) : undefined), area: (maxx - minx) * (maxy - miny), landmarks: lm.map((p) => ({ x: p.x, y: p.y, z: p.z })) };
   });
   out.sort((a, b) => b.area - a.area);
-  (window as unknown as Record<string, unknown>).__loomisRaw = res.faceLandmarks.map((lm, i) => ({
-    lmk: anglesFromRotation(rotationFromLandmarks(lm, W, H)),
-    mat: res.facialTransformationMatrixes?.[i] ? anglesFromRotation(rotationFromMatrix(Array.from(res.facialTransformationMatrixes[i].data))) : null,
-    t: res.facialTransformationMatrixes?.[i] ? Array.from(res.facialTransformationMatrixes[i].data).slice(12) : null,
-  }));
+  if (import.meta.env.DEV || (typeof location !== 'undefined' && new URLSearchParams(location.search).has('debug'))) {
+    (window as unknown as Record<string, unknown>).__loomisRaw = res.faceLandmarks.map((lm, i) => ({
+      lmk: anglesFromRotation(rotationFromLandmarks(lm, W, H)),
+      mat: res.facialTransformationMatrixes?.[i] ? anglesFromRotation(rotationFromMatrix(Array.from(res.facialTransformationMatrixes[i].data))) : null,
+      t: res.facialTransformationMatrixes?.[i] ? Array.from(res.facialTransformationMatrixes[i].data).slice(12) : null,
+    }));
+  }
   return out;
 }

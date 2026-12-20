@@ -74,6 +74,18 @@ export type PortraitLayerId =
   | 'hatching'
   | 'finish';
 
+export const AUXILIARY_PORTRAIT_LAYERS: ReadonlySet<PortraitLayerId> = new Set([
+  'sphere',
+  'axes',
+  'planes',
+  'thirds',
+  'features_guide',
+]);
+
+export function isAuxiliaryLayer(id: PortraitLayerId): boolean {
+  return AUXILIARY_PORTRAIT_LAYERS.has(id);
+}
+
 export interface PortraitStepSpec {
   step: number;
   title: string;
