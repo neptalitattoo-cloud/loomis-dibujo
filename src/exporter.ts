@@ -14,6 +14,11 @@ function makeCanvas(w: number, h: number) {
   c.width = w; c.height = h;
   return c;
 }
+function requireCtx2d(c: HTMLCanvasElement): CanvasRenderingContext2D {
+  const ctx = c.getContext('2d');
+  if (!ctx) throw new Error('El navegador no pudo reservar memoria para el lienzo de exportación');
+  return ctx;
+}
 function releaseCanvas(c: HTMLCanvasElement) {
   c.width = 0;
   c.height = 0;
@@ -36,13 +41,14 @@ export async function compositeBlob(photo: HTMLCanvasElement, pose: Pose, upTo: 
   const c = makeCanvas(photo.width, photo.height);
   const g = makeCanvas(photo.width, photo.height);
   try {
-    const ctx = c.getContext('2d')!;
+    const ctx = requireCtx2d(c);
+    const gctx = requireCtx2d(g);
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, c.width, c.height);
     ctx.globalAlpha = photoAlpha;
     ctx.drawImage(photo, 0, 0);
     ctx.globalAlpha = 1;
-    drawGuides(g.getContext('2d')!, pose, { upTo, color: st.color, accent: st.color, showHidden: st.showHidden, showLabels: false });
+    drawGuides(gctx, pose, { upTo, color: st.color, accent: st.color, showHidden: st.showHidden, showLabels: false });
     ctx.globalAlpha = guideAlpha;
     ctx.drawImage(g, 0, 0);
     return await canvasToBlob(c);
@@ -71,10 +77,9 @@ En el iPad:
 export async function layersZip(photo: HTMLCanvasElement, pose: Pose, st: ExportStyle, onProgress?: (i: number) => void) {
   const zip = new JSZip();
   zip.file('00_foto.jpg', await new Promise<Blob>((res, rej) => photo.toBlob((b) => (b ? res(b) : rej(new Error('JPG'))), 'image/jpeg', 0.92)));
-  // M5: reutilizar un único canvas de exportación para reducir presión de memoria en iPad
   const c = makeCanvas(photo.width, photo.height);
-  const ctx = c.getContext('2d')!;
   try {
+    const ctx = requireCtx2d(c);
     for (let i = 1; i <= 9; i++) {
       onProgress?.(i);
       ctx.clearRect(0, 0, c.width, c.height);
@@ -100,7 +105,7 @@ export async function portraitStepBlob(
 ) {
   const c = makeCanvas(photo.width, photo.height);
   try {
-    const ctx = c.getContext('2d')!;
+    const ctx = requireCtx2d(c);
     ctx.fillStyle = '#faf9f5';
     ctx.fillRect(0, 0, c.width, c.height);
 
@@ -124,10 +129,11 @@ interface ProcreateLayerDef {
   layers: PortraitLayerId[];
   stepForContext: number;
   transparent: boolean;
+  inFinalComposite?: boolean;
 }
 
-// A5: las capas definitivas (05, 06, 08, 09) se renderizan con el contexto canónico del acabado final (step 9)
-// para que al superponerlas sobre blanco reconstruyan exactamente 10_acabado_final_sobre_blanco.png.
+// A5 & B2: las capas definitivas (05, 06, 08, 09) se renderizan con el contexto canónico del acabado final (step 9)
+// y se recomponen en ese orden sobre blanco para generar 10_acabado_final_sobre_blanco.png con identidad píxel a píxel.
 const PROCREATE_LAYERS: ProcreateLayerDef[] = [
   // Líneas auxiliares de construcción (se pueden apagar sin perder los rasgos)
   { file: '01_aux_esfera.png', layers: ['sphere'], stepForContext: 1, transparent: true },
@@ -135,11 +141,11 @@ const PROCREATE_LAYERS: ProcreateLayerDef[] = [
   { file: '03_aux_plano_mandibula_tercios.png', layers: ['planes', 'thirds'], stepForContext: 3, transparent: true },
   { file: '04_aux_ubicacion_rasgos.png', layers: ['features_guide'], stepForContext: 4, transparent: true },
   // Dibujo definitivo y sombreado (separados de las guías auxiliares)
-  { file: '05_dibujo_silueta_y_masas.png', layers: ['silhouette'], stepForContext: 9, transparent: true },
-  { file: '06_dibujo_linea_limpia.png', layers: ['clean_line'], stepForContext: 9, transparent: true },
+  { file: '05_dibujo_silueta_y_masas.png', layers: ['silhouette'], stepForContext: 9, transparent: true, inFinalComposite: true },
+  { file: '06_dibujo_linea_limpia.png', layers: ['clean_line'], stepForContext: 9, transparent: true, inFinalComposite: true },
   { file: '07_sombra_mapa_3_valores.png', layers: ['value_map'], stepForContext: 7, transparent: true },
-  { file: '08_sombra_tramas_volumen.png', layers: ['hatching'], stepForContext: 9, transparent: true },
-  { file: '09_dibujo_acabado_trazos.png', layers: ['finish'], stepForContext: 9, transparent: true },
+  { file: '08_sombra_tramas_volumen.png', layers: ['hatching'], stepForContext: 9, transparent: true, inFinalComposite: true },
+  { file: '09_dibujo_acabado_trazos.png', layers: ['finish'], stepForContext: 9, transparent: true, inFinalComposite: true },
 ];
 
 const PORTRAIT_README = `Retrato guiado (Loomis paso a paso) — capas para Procreate
@@ -155,7 +161,7 @@ CONTENIDO DEL ZIP (orden de abajo hacia arriba en Procreate)
 03_aux_plano_mandibula_tercios.png plano lateral, mandíbula y mentón (y tercios si están activos)
 04_aux_ubicacion_rasgos.png       ubicación ligera de ojos, nariz, cejas y boca
 
-— CAPA DE ESTUDIO DE VALORES (úsala en el paso 7 y apágala en el acabado final) —
+— CAPA DE ESTUDIO DE VALORES (paso 7 al 100 %, paso 8 al 45 %, apagada en el paso 9) —
 07_sombra_mapa_3_valores.png      mapa de luz, medio tono y sombra (solo estudio)
 
 — CAPAS DE DIBUJO DEFINITIVO (en este orden sobre fondo blanco reconstruyen el acabado final exacto) —
@@ -165,7 +171,7 @@ CONTENIDO DEL ZIP (orden de abajo hacia arriba en Procreate)
 09_dibujo_acabado_trazos.png      acentos oscuros y textura selectiva
 
 — REFERENCIA FINAL —
-10_acabado_final_sobre_blanco.png retrato terminado sobre papel blanco (sin guías)
+10_acabado_final_sobre_blanco.png retrato terminado sobre papel blanco (recomposición exacta de 05 + 06 + 08 + 09)
 
 CÓMO USARLO EN PROCREATE (iPad)
 1. Descomprime el ZIP en la app Archivos.
@@ -174,8 +180,10 @@ CÓMO USARLO EN PROCREATE (iPad)
 4. Apaga la capa de la foto (00) y deja el fondo blanco encendido mientras practicas.
 5. Al terminar el paso 6 (línea limpia), APAGA las capas auxiliares 01_aux a 04_aux:
    tus rasgos en 05_dibujo y 06_dibujo quedarán intactos.
-6. Al llegar al acabado final (pasos 8 y 9), APAGA también 07_sombra_mapa_3_valores.png.
-   Con solo 05, 06, 08 y 09 encendidas sobre fondo blanco obtendrás el resultado idéntico a
+6. En el paso 7 usa 07_sombra_mapa_3_valores.png al 100 %; en el paso 8 bájala a ~45 % de opacidad
+   mientras trabajas las tramas de 08_sombra_tramas_volumen.png (igual que en pantalla).
+7. Al llegar al acabado final (paso 9), APAGA por completo 07_sombra_mapa_3_valores.png.
+   Con solo 05, 06, 08 y 09 encendidas sobre fondo blanco obtendrás el resultado idéntico al píxel a
    10_acabado_final_sobre_blanco.png.
 `;
 
@@ -192,15 +200,19 @@ export async function portraitProcreateZip(
     await new Promise<Blob>((res, rej) => photo.toBlob((b) => (b ? res(b) : rej(new Error('JPG'))), 'image/jpeg', 0.92))
   );
 
-  // M5: reutilizar un único canvas de exportación para todas las capas y la referencia final
+  // B2: reutilizar un canvas de capa y recomponer las 4 capas finales exactas (05, 06, 08, 09) sobre blanco
   const c = makeCanvas(photo.width, photo.height);
-  const ctx = c.getContext('2d')!;
+  const finalC = makeCanvas(photo.width, photo.height);
   try {
+    const ctx = requireCtx2d(c);
+    const finalCtx = requireCtx2d(finalC);
+    finalCtx.fillStyle = '#ffffff';
+    finalCtx.fillRect(0, 0, finalC.width, finalC.height);
+
     for (let i = 0; i < PROCREATE_LAYERS.length; i++) {
       onProgress?.(i + 1, total);
       const def = PROCREATE_LAYERS[i];
       ctx.clearRect(0, 0, c.width, c.height);
-      // B2: respetar explícitamente opts.showThirds al construir la capa 03
       const layers = opts.showThirds ? def.layers : def.layers.filter((id) => id !== 'thirds');
       drawPortraitStep(ctx, model, {
         step: def.stepForContext,
@@ -208,23 +220,18 @@ export async function portraitProcreateZip(
         showThirds: opts.showThirds,
         transparentBg: def.transparent,
       });
+      if (def.inFinalComposite) {
+        finalCtx.drawImage(c, 0, 0);
+      }
       zip.file(def.file, await canvasToBlob(c));
       await new Promise((r) => setTimeout(r, 0));
     }
 
     onProgress?.(total, total);
-    ctx.clearRect(0, 0, c.width, c.height);
-    drawPortraitStep(ctx, model, {
-      step: 9,
-      showConstruction: false,
-      showEraseHints: false,
-      showThirds: false,
-      transparentBg: false,
-      paperColor: '#ffffff',
-    });
-    zip.file('10_acabado_final_sobre_blanco.png', await canvasToBlob(c));
+    zip.file('10_acabado_final_sobre_blanco.png', await canvasToBlob(finalC));
   } finally {
     releaseCanvas(c);
+    releaseCanvas(finalC);
   }
   zip.file('GUIA_PROCREATE.txt', PORTRAIT_README);
   return zip.generateAsync({ type: 'blob', compression: 'STORE' });

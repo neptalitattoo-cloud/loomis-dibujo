@@ -6,7 +6,9 @@ import {
   isZoneAllowed,
   LIGHT_CUT,
   ZONE_CLOTHES,
+  ZONE_EAR,
   ZONE_HAIR,
+  ZONE_NECK,
   type PortraitModel,
   type Pt,
 } from './portrait';
@@ -220,6 +222,10 @@ function sampleMaskBilinear(mask: Uint8Array, aw: number, ah: number, u: number,
   return top + (bot - top) * ty;
 }
 
+function canUseNeuralLine(model: PortraitModel): boolean {
+  return Boolean(model.neuralSketch && model.features.hasLandmarks && model.features.alignmentDrift < 0.16);
+}
+
 function drawMaskedOpenSketch(
   ctx: CanvasRenderingContext2D,
   model: PortraitModel,
@@ -232,6 +238,7 @@ function drawMaskedOpenSketch(
     usePaperTooth: boolean;
     clothesScale?: number;
     hairScale?: number;
+    strictBinaryMask?: boolean;
   }
 ) {
   const sketch = model.neuralSketch;
@@ -245,46 +252,53 @@ function drawMaskedOpenSketch(
   const off = document.createElement('canvas');
   off.width = sw;
   off.height = sh;
-  const octx = off.getContext('2d')!;
-  const id = octx.createImageData(sw, sh);
-  const d = id.data;
-  const [cr, cg, cb] = opts.rgb;
-  const invDenom = 1 / Math.max(0.05, 1 - opts.minDark);
+  try {
+    const octx = off.getContext('2d');
+    if (!octx) return;
+    const id = octx.createImageData(sw, sh);
+    const d = id.data;
+    const [cr, cg, cb] = opts.rgb;
+    const invDenom = 1 / Math.max(0.05, 1 - opts.minDark);
 
-  for (let y = 0; y < sh; y++) {
-    const v = sh > 1 ? y / (sh - 1) : 0;
-    const ay = Math.min(ah - 1, Math.floor(v * ah));
-    const row = y * sw;
-    for (let x = 0; x < sw; x++) {
-      const raw = darkness[row + x];
-      if (raw <= opts.minDark) continue;
-      const u = sw > 1 ? x / (sw - 1) : 0;
-      const m = sampleMaskBilinear(effMask, aw, ah, u, v);
-      if (m <= 0.06) continue;
+    for (let y = 0; y < sh; y++) {
+      const v = sh > 1 ? y / (sh - 1) : 0;
+      const ay = Math.min(ah - 1, Math.floor(v * ah));
+      const row = y * sw;
+      for (let x = 0; x < sw; x++) {
+        const raw = darkness[row + x];
+        if (raw <= opts.minDark) continue;
+        const u = sw > 1 ? x / (sw - 1) : 0;
+        const ax = Math.min(aw - 1, Math.floor(u * aw));
+        // M5: en modo de zonas ocultas, recorte binario estricto para evitar halos por interpolación bilineal
+        const m = opts.strictBinaryMask ? effMask[ay * aw + ax] : sampleMaskBilinear(effMask, aw, ah, u, v);
+        if (m <= 0.06) continue;
 
-      const ax = Math.min(aw - 1, Math.floor(u * aw));
-      const z = zoneMap[ay * aw + ax];
-      const zMul = z === ZONE_CLOTHES ? clothesMul : z === ZONE_HAIR ? hairMul : 1;
+        const z = zoneMap[ay * aw + ax];
+        const zMul = z === ZONE_CLOTHES ? clothesMul : z === ZONE_HAIR ? hairMul : 1;
 
-      let s = Math.min(1, ((raw - opts.minDark) * invDenom) * opts.gain * zMul);
-      if (opts.usePaperTooth) {
-        s = pencilWithPaper(s, x, y, grain);
+        let s = Math.min(1, ((raw - opts.minDark) * invDenom) * opts.gain * zMul);
+        if (opts.usePaperTooth) {
+          s = pencilWithPaper(s, x, y, grain);
+        }
+        const alpha = Math.round(Math.min(1, s * m) * opts.maxAlpha);
+        if (alpha <= 1) continue;
+        const p = (row + x) * 4;
+        d[p] = cr;
+        d[p + 1] = cg;
+        d[p + 2] = cb;
+        d[p + 3] = alpha;
       }
-      const alpha = Math.round(Math.min(1, s * m) * opts.maxAlpha);
-      if (alpha <= 1) continue;
-      const p = (row + x) * 4;
-      d[p] = cr;
-      d[p + 1] = cg;
-      d[p + 2] = cb;
-      d[p + 3] = alpha;
     }
+    octx.putImageData(id, 0, 0);
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(off, 0, 0, model.width, model.height);
+    ctx.restore();
+  } finally {
+    off.width = 0;
+    off.height = 0;
   }
-  octx.putImageData(id, 0, 0);
-  ctx.save();
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(off, 0, 0, model.width, model.height);
-  ctx.restore();
 }
 
 export function drawPortraitStep(
@@ -357,6 +371,86 @@ export function drawPortraitStep(
     return effMaskCache;
   };
 
+  // M5: máscara binaria estricta a resolución de salida para garantizar alfa 0 en zonas desactivadas
+  let disabledMaskCanvas: HTMLCanvasElement | null = null;
+  let layerScratch: HTMLCanvasElement | null = null;
+  const getDisabledMaskCanvas = (): HTMLCanvasElement | null => {
+    if (allZonesEnabled) return null;
+    if (disabledMaskCanvas) return disabledMaskCanvas;
+    const mc = document.createElement('canvas');
+    mc.width = a.aw;
+    mc.height = a.ah;
+    const mctx = mc.getContext('2d');
+    if (!mctx) {
+      mc.width = 0;
+      mc.height = 0;
+      return null;
+    }
+    const id = mctx.createImageData(a.aw, a.ah);
+    const d = id.data;
+    const n = a.aw * a.ah;
+    for (let i = 0; i < n; i++) {
+      const z = a.zoneMap[i];
+      const disabled =
+        (z === ZONE_HAIR && !sil.showHair) ||
+        (z === ZONE_EAR && !sil.showEars) ||
+        (z === ZONE_NECK && !sil.showNeck) ||
+        (z === ZONE_CLOTHES && !sil.showShoulders);
+      if (disabled) {
+        const p = i * 4;
+        d[p] = 255;
+        d[p + 1] = 255;
+        d[p + 2] = 255;
+        d[p + 3] = 255;
+      }
+    }
+    mctx.putImageData(id, 0, 0);
+    disabledMaskCanvas = mc;
+    return mc;
+  };
+
+  const withStrictZoneMask = (targetCtx: CanvasRenderingContext2D, drawFn: (c: CanvasRenderingContext2D) => void) => {
+    if (allZonesEnabled) {
+      drawFn(targetCtx);
+      return;
+    }
+    const maskCanvas = getDisabledMaskCanvas();
+    if (!maskCanvas) {
+      drawFn(targetCtx);
+      return;
+    }
+    const tr = targetCtx.getTransform();
+    const sx = Math.max(0.05, Math.min(1, Math.hypot(tr.a, tr.b)));
+    const sw = Math.max(1, Math.round(model.width * sx));
+    const sh = Math.max(1, Math.round(model.height * sx));
+    if (!layerScratch) layerScratch = document.createElement('canvas');
+    if (layerScratch.width !== sw || layerScratch.height !== sh) {
+      layerScratch.width = sw;
+      layerScratch.height = sh;
+    }
+    const lctx = layerScratch.getContext('2d');
+    if (!lctx) {
+      drawFn(targetCtx);
+      return;
+    }
+    lctx.clearRect(0, 0, sw, sh);
+    lctx.save();
+    lctx.lineCap = 'round';
+    lctx.lineJoin = 'round';
+    if (sx < 0.999) lctx.scale(sx, sx);
+    drawFn(lctx);
+    lctx.restore();
+
+    // Recorte binario estricto de las zonas desactivadas sin suavizado de bordes
+    lctx.save();
+    lctx.globalCompositeOperation = 'destination-out';
+    lctx.imageSmoothingEnabled = false;
+    lctx.drawImage(maskCanvas, 0, 0, sw, sh);
+    lctx.restore();
+
+    targetCtx.drawImage(layerScratch, 0, 0, model.width, model.height);
+  };
+
   // B1: filtrar segmentos por su tipo semántico en lugar de longitud de puntos
   const drawLoomisByKinds = (kinds: ReadonlySet<SegmentKind>, role: LayerRole, weightMult = 1) => {
     for (const s of pr.segments) {
@@ -375,7 +469,10 @@ export function drawPortraitStep(
   const FACE_AXIS_KINDS: ReadonlySet<SegmentKind> = new Set(['faceAxis']);
   const JAW_KINDS: ReadonlySet<SegmentKind> = new Set(['jaw', 'frontPlane']);
 
+  const MASKED_LAYERS = new Set<PortraitLayerId>(['silhouette', 'clean_line', 'value_map', 'hatching', 'finish']);
+  try {
   for (const item of drawQueue) {
+    const runLayer = (ctx: CanvasRenderingContext2D) => {
     ctx.save();
     switch (item.id) {
       case 'sphere': {
@@ -444,7 +541,7 @@ export function drawPortraitStep(
 
       case 'silhouette': {
         // Paso 5: silueta exterior del cabello o contorno del cráneo (M7), nacimiento, orejas, cuello y hombros
-        const hasNeuralLine = Boolean(model.neuralSketch && model.features.alignmentDrift < 0.16);
+        const hasNeuralLine = canUseNeuralLine(model);
         applyRoleStyle(ctx, item.role, base, 1.05);
         if (hasNeuralLine && opts.step >= 6) {
           // En pasos 6-9 opensketch ya aporta el contorno real de cabello, cuello y hombros;
@@ -483,7 +580,7 @@ export function drawPortraitStep(
         // Paso 6: parecido y línea limpia — opensketch.onnx local con intensidad regulable en vivo
         const pencil = model.pencil ?? DEFAULT_PENCIL_STYLE;
         const lineInt = pencil.lineIntensity;
-        const useNeuralLine = Boolean(model.neuralSketch && model.features.alignmentDrift < 0.16);
+        const useNeuralLine = canUseNeuralLine(model);
 
         if (useNeuralLine) {
           const effMask = getEffMask();
@@ -498,6 +595,7 @@ export function drawPortraitStep(
             usePaperTooth: true,
             clothesScale: 0.84,
             hairScale: 0.90,
+            strictBinaryMask: !allZonesEnabled,
           });
           ctx.restore();
 
@@ -620,30 +718,36 @@ export function drawPortraitStep(
         const off = document.createElement('canvas');
         off.width = a.aw;
         off.height = a.ah;
-        const octx = off.getContext('2d')!;
-        const id = octx.createImageData(a.aw, a.ah);
-        const d = id.data;
-
-        for (let y = 0; y < a.ah; y++) {
-          const row = y * a.aw;
-          for (let x = 0; x < a.aw; x++) {
-            const i = row + x;
-            if (!effMask[i]) continue;
-            const band = a.valueBand[i];
-            if (band === 0) continue; // luz = conservar papel blanco
-            const z = a.zoneMap[i];
-            const zScale = z === ZONE_CLOTHES ? 0.68 : z === ZONE_HAIR ? 0.82 : 1.0;
-            const baseStrength = (band === 2 ? 0.30 : 0.14) * zScale * (0.75 + 0.25 * contr);
-            const textured = pencilWithPaper(Math.min(0.85, baseStrength), x, y, grain);
-            const p = i * 4;
-            d[p] = 40;
-            d[p + 1] = 38;
-            d[p + 2] = 36;
-            d[p + 3] = Math.round(textured * 220 * washScale);
+        try {
+          const octx = off.getContext('2d');
+          if (octx) {
+            const id = octx.createImageData(a.aw, a.ah);
+            const d = id.data;
+            for (let y = 0; y < a.ah; y++) {
+              const row = y * a.aw;
+              for (let x = 0; x < a.aw; x++) {
+                const i = row + x;
+                if (!effMask[i]) continue;
+                const band = a.valueBand[i];
+                if (band === 0) continue; // luz = conservar papel blanco
+                const z = a.zoneMap[i];
+                const zScale = z === ZONE_CLOTHES ? 0.68 : z === ZONE_HAIR ? 0.82 : 1.0;
+                const baseStrength = (band === 2 ? 0.30 : 0.14) * zScale * (0.75 + 0.25 * contr);
+                const textured = pencilWithPaper(Math.min(0.85, baseStrength), x, y, grain);
+                const p = i * 4;
+                d[p] = 40;
+                d[p + 1] = 38;
+                d[p + 2] = 36;
+                d[p + 3] = Math.round(textured * 220 * washScale);
+              }
+            }
+            octx.putImageData(id, 0, 0);
+            ctx.drawImage(off, 0, 0, model.width, model.height);
           }
+        } finally {
+          off.width = 0;
+          off.height = 0;
         }
-        octx.putImageData(id, 0, 0);
-        ctx.drawImage(off, 0, 0, model.width, model.height);
 
         if (isStep7) {
           const midContours = allZonesEnabled
@@ -691,44 +795,51 @@ export function drawPortraitStep(
         const off = document.createElement('canvas');
         off.width = a.aw;
         off.height = a.ah;
-        const octx = off.getContext('2d')!;
-        const id = octx.createImageData(a.aw, a.ah);
-        const d = id.data;
-        for (let y = 0; y < a.ah; y++) {
-          const row = y * a.aw;
-          for (let x = 0; x < a.aw; x++) {
-            const i = row + x;
-            if (!effMask[i]) continue;
-            const rawL = a.lumSmooth[i];
-            const l = Math.max(0, Math.min(1, 0.5 + (rawL - 0.5) * contr));
-            const z = a.zoneMap[i];
-            // La piel empieza a modelar suavemente desde 0.76 (conservando ~15-20% de luces puras)
-            const cut = z === ZONE_CLOTHES || z === ZONE_HAIR ? LIGHT_CUT : 0.80;
-            if (l >= cut) continue;
-            const t = (cut - l) / cut;
+        try {
+          const octx = off.getContext('2d');
+          if (octx) {
+            const id = octx.createImageData(a.aw, a.ah);
+            const d = id.data;
+            for (let y = 0; y < a.ah; y++) {
+              const row = y * a.aw;
+              for (let x = 0; x < a.aw; x++) {
+                const i = row + x;
+                if (!effMask[i]) continue;
+                const rawL = a.lumSmooth[i];
+                const l = Math.max(0, Math.min(1, 0.5 + (rawL - 0.5) * contr));
+                const z = a.zoneMap[i];
+                // La piel empieza a modelar suavemente desde 0.76 (conservando ~15-20% de luces puras)
+                const cut = z === ZONE_CLOTHES || z === ZONE_HAIR ? LIGHT_CUT : 0.80;
+                if (l >= cut) continue;
+                const t = (cut - l) / cut;
 
-            let toneStrength: number;
-            if (z === ZONE_CLOTHES) {
-              // Ropa ligera y aireada: enmarca el retrato sin empastar ni competir con el rostro
-              toneStrength = Math.pow(t, 1.40) * 0.32 * washSoftMul;
-            } else if (z === ZONE_HAIR) {
-              // Cabello luminoso: volumen equilibrado que deja respirar mechones y brillos
-              toneStrength = Math.pow(t, 1.38) * 0.41 * washSoftMul;
-            } else {
-              // Rostro, cuello y orejas: esfumino suave y escultórico (mejillas, nariz, sienes, mandíbula)
-              toneStrength = Math.pow(t, 1.15) * 0.56 * washSoftMul;
+                let toneStrength: number;
+                if (z === ZONE_CLOTHES) {
+                  // Ropa ligera y aireada: enmarca el retrato sin empastar ni competir con el rostro
+                  toneStrength = Math.pow(t, 1.40) * 0.32 * washSoftMul;
+                } else if (z === ZONE_HAIR) {
+                  // Cabello luminoso: volumen equilibrado que deja respirar mechones y brillos
+                  toneStrength = Math.pow(t, 1.38) * 0.41 * washSoftMul;
+                } else {
+                  // Rostro, cuello y orejas: esfumino suave y escultórico (mejillas, nariz, sienes, mandíbula)
+                  toneStrength = Math.pow(t, 1.15) * 0.56 * washSoftMul;
+                }
+
+                const textured = pencilWithPaper(Math.min(0.85, toneStrength), x, y, grain);
+                const p = i * 4;
+                d[p] = 36;
+                d[p + 1] = 34;
+                d[p + 2] = 32;
+                d[p + 3] = Math.round(textured * 232);
+              }
             }
-
-            const textured = pencilWithPaper(Math.min(0.85, toneStrength), x, y, grain);
-            const p = i * 4;
-            d[p] = 36;
-            d[p + 1] = 34;
-            d[p + 2] = 32;
-            d[p + 3] = Math.round(textured * 232);
+            octx.putImageData(id, 0, 0);
+            ctx.drawImage(off, 0, 0, model.width, model.height);
           }
+        } finally {
+          off.width = 0;
+          off.height = 0;
         }
-        octx.putImageData(id, 0, 0);
-        ctx.drawImage(off, 0, 0, model.width, model.height);
 
         // Tramas curvas guiadas por ETF equilibradas por zona (más suaves en rostro/ropa para acabado armonioso)
         ctx.strokeStyle = '#2d2b28';
@@ -755,7 +866,7 @@ export function drawPortraitStep(
         const contr = pencil.contrast;
         const effMask = getEffMask();
         const grain = getPaperGrain();
-        const useNeuralLine = Boolean(model.neuralSketch && model.features.alignmentDrift < 0.16);
+        const useNeuralLine = canUseNeuralLine(model);
 
         const washSoftMul = 0.84 + (soft - 0.5) * 0.32;
         const hatchVisMul = Math.max(0.20, Math.min(1.38, 1.48 - soft * 0.78));
@@ -763,43 +874,50 @@ export function drawPortraitStep(
         const off = document.createElement('canvas');
         off.width = a.aw;
         off.height = a.ah;
-        const octx = off.getContext('2d')!;
-        const id = octx.createImageData(a.aw, a.ah);
-        const d = id.data;
-        for (let y = 0; y < a.ah; y++) {
-          const row = y * a.aw;
-          for (let x = 0; x < a.aw; x++) {
-            const i = row + x;
-            if (!effMask[i]) continue;
-            const rawL = a.lumSmooth[i];
-            const l = Math.max(0, Math.min(1, 0.5 + (rawL - 0.5) * contr));
-            const z = a.zoneMap[i];
-            const cut = z === ZONE_CLOTHES || z === ZONE_HAIR ? 0.50 : 0.58;
-            if (l >= cut) continue;
-            const t = (cut - l) / cut;
+        try {
+          const octx = off.getContext('2d');
+          if (octx) {
+            const id = octx.createImageData(a.aw, a.ah);
+            const d = id.data;
+            for (let y = 0; y < a.ah; y++) {
+              const row = y * a.aw;
+              for (let x = 0; x < a.aw; x++) {
+                const i = row + x;
+                if (!effMask[i]) continue;
+                const rawL = a.lumSmooth[i];
+                const l = Math.max(0, Math.min(1, 0.5 + (rawL - 0.5) * contr));
+                const z = a.zoneMap[i];
+                const cut = z === ZONE_CLOTHES || z === ZONE_HAIR ? 0.50 : 0.58;
+                if (l >= cut) continue;
+                const t = (cut - l) / cut;
 
-            let deepStrength: number;
-            if (z === ZONE_CLOTHES) {
-              // Ropa ligera en paso 9 (no se oscurece en exceso)
-              deepStrength = Math.pow(t, 1.50) * 0.26 * washSoftMul;
-            } else if (z === ZONE_HAIR) {
-              // Cabello con profundidad suave, nunca empastado
-              deepStrength = Math.pow(t, 1.42) * 0.35 * washSoftMul;
-            } else {
-              // Oclusiones suaves en rostro y cuello (cuencas, lados de nariz, bajo mentón)
-              deepStrength = Math.pow(t, 1.30) * 0.44 * washSoftMul;
+                let deepStrength: number;
+                if (z === ZONE_CLOTHES) {
+                  // Ropa ligera en paso 9 (no se oscurece en exceso)
+                  deepStrength = Math.pow(t, 1.50) * 0.26 * washSoftMul;
+                } else if (z === ZONE_HAIR) {
+                  // Cabello con profundidad suave, nunca empastado
+                  deepStrength = Math.pow(t, 1.42) * 0.35 * washSoftMul;
+                } else {
+                  // Oclusiones suaves en rostro y cuello (cuencas, lados de nariz, bajo mentón)
+                  deepStrength = Math.pow(t, 1.30) * 0.44 * washSoftMul;
+                }
+
+                const textured = pencilWithPaper(Math.min(0.85, deepStrength), x, y, grain);
+                const p = i * 4;
+                d[p] = 24;
+                d[p + 1] = 22;
+                d[p + 2] = 20;
+                d[p + 3] = Math.round(textured * 235);
+              }
             }
-
-            const textured = pencilWithPaper(Math.min(0.85, deepStrength), x, y, grain);
-            const p = i * 4;
-            d[p] = 24;
-            d[p + 1] = 22;
-            d[p + 2] = 20;
-            d[p + 3] = Math.round(textured * 235);
+            octx.putImageData(id, 0, 0);
+            ctx.drawImage(off, 0, 0, model.width, model.height);
           }
+        } finally {
+          off.width = 0;
+          off.height = 0;
         }
-        octx.putImageData(id, 0, 0);
-        ctx.drawImage(off, 0, 0, model.width, model.height);
 
         // Pasada de acento 6B de opensketch priorizando el rostro y suavizando ropa/cabello
         if (useNeuralLine) {
@@ -811,10 +929,12 @@ export function drawPortraitStep(
             usePaperTooth: false,
             clothesScale: 0.65,
             hairScale: 0.78,
+            strictBinaryMask: !allZonesEnabled,
           });
         }
 
-        // Tramas profundas (tier 3) muy selectivas
+        // Tramas profundas (tier 3) muy selectivas (aisladas con save/restore para no filtrar globalAlpha — M8)
+        ctx.save();
         ctx.strokeStyle = '#1c1a18';
         for (const h of a.hatches) {
           if (h.tier !== 3) continue;
@@ -824,8 +944,10 @@ export function drawPortraitStep(
           ctx.lineWidth = base * h.weight * 0.54;
           strokePath(ctx, h.pts);
         }
+        ctx.restore();
 
         if (!useNeuralLine) {
+          ctx.save();
           ctx.strokeStyle = '#1c1a18';
           ctx.globalAlpha = Math.min(0.85, 0.50 * lineInt);
           ctx.lineWidth = base * 0.70;
@@ -833,11 +955,13 @@ export function drawPortraitStep(
             if (!isZoneAllowed(edge.zone, sil)) continue;
             strokePath(ctx, edge.pts);
           }
+          ctx.restore();
         }
 
         // Puntos focales del rostro: pupilas aterciopeladas con brillo blanco nítido
         const finishEye = (up: Pt[], lo: Pt[], iris: { x: number; y: number; r: number }) => {
           ctx.save();
+          ctx.globalAlpha = 1;
           if (!useNeuralLine) {
             ctx.strokeStyle = '#151412';
             ctx.globalAlpha = Math.min(1, 0.92 * lineInt);
@@ -896,6 +1020,19 @@ export function drawPortraitStep(
       }
     }
     ctx.restore();
+    };
+    if (!allZonesEnabled && MASKED_LAYERS.has(item.id)) {
+      withStrictZoneMask(ctx, runLayer);
+    } else {
+      runLayer(ctx);
+    }
+  }
+  } finally {
+    const release = (el: HTMLCanvasElement | null) => {
+      if (el) { el.width = 0; el.height = 0; }
+    };
+    release(disabledMaskCanvas);
+    release(layerScratch);
   }
 
   ctx.restore();

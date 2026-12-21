@@ -265,6 +265,7 @@ export function buildFeatureGeometry(
     const drift =
       Math.hypot(pose.cx - basePose.cx, pose.cy - basePose.cy) / baseScale +
       Math.abs(sRatio - 1) +
+      Math.abs(jawRatio - 1) * 0.85 +
       Math.abs(pose.yaw - basePose.yaw) / 45 +
       Math.abs(pose.pitch - basePose.pitch) / 45 +
       Math.abs(pose.roll - basePose.roll) / 45;
@@ -398,7 +399,7 @@ export function buildFeatureGeometry(
 
   return {
     hasLandmarks: false,
-    alignmentDrift: 0,
+    alignmentDrift: 1,
     rightBrow,
     leftBrow,
     rightEyeUpper,
@@ -473,19 +474,25 @@ function rasterizePolygonMask(pts: Pt[], aw: number, ah: number, scaleX: number,
   const c = document.createElement('canvas');
   c.width = aw;
   c.height = ah;
-  const ctx = c.getContext('2d', { willReadFrequently: true })!;
-  ctx.fillStyle = '#ffffff';
-  if (pts.length >= 3) {
-    ctx.beginPath();
-    ctx.moveTo(pts[0][0] / scaleX, pts[0][1] / scaleY);
-    for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0] / scaleX, pts[i][1] / scaleY);
-    ctx.closePath();
-    ctx.fill();
+  try {
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return new Uint8Array(aw * ah);
+    ctx.fillStyle = '#ffffff';
+    if (pts.length >= 3) {
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0] / scaleX, pts[0][1] / scaleY);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0] / scaleX, pts[i][1] / scaleY);
+      ctx.closePath();
+      ctx.fill();
+    }
+    const d = ctx.getImageData(0, 0, aw, ah).data;
+    const out = new Uint8Array(aw * ah);
+    for (let i = 0; i < aw * ah; i++) out[i] = d[i * 4] > 128 ? 1 : 0;
+    return out;
+  } finally {
+    c.width = 0;
+    c.height = 0;
   }
-  const d = ctx.getImageData(0, 0, aw, ah).data;
-  const out = new Uint8Array(aw * ah);
-  for (let i = 0; i < aw * ah; i++) out[i] = d[i * 4] > 128 ? 1 : 0;
-  return out;
 }
 
 export function extractMarchingContours(
@@ -541,14 +548,20 @@ export function extractBaseImageData(photo: HTMLCanvasElement): BaseImageData {
   const off = document.createElement('canvas');
   off.width = aw;
   off.height = ah;
-  const octx = off.getContext('2d', { willReadFrequently: true })!;
-  octx.drawImage(photo, 0, 0, aw, ah);
-  const rgba = octx.getImageData(0, 0, aw, ah).data;
-  const lumRaw = new Float32Array(aw * ah);
-  for (let i = 0; i < aw * ah; i++) {
-    lumRaw[i] = (0.299 * rgba[i * 4] + 0.587 * rgba[i * 4 + 1] + 0.114 * rgba[i * 4 + 2]) / 255;
+  try {
+    const octx = off.getContext('2d', { willReadFrequently: true });
+    if (!octx) throw new Error('No se pudo crear el contexto 2D para analizar la foto');
+    octx.drawImage(photo, 0, 0, aw, ah);
+    const rgba = octx.getImageData(0, 0, aw, ah).data;
+    const lumRaw = new Float32Array(aw * ah);
+    for (let i = 0; i < aw * ah; i++) {
+      lumRaw[i] = (0.299 * rgba[i * 4] + 0.587 * rgba[i * 4 + 1] + 0.114 * rgba[i * 4 + 2]) / 255;
+    }
+    return { aw, ah, width: photo.width, height: photo.height, scaleX, scaleY, rgba, lumRaw };
+  } finally {
+    off.width = 0;
+    off.height = 0;
   }
-  return { aw, ah, width: photo.width, height: photo.height, scaleX, scaleY, rgba, lumRaw };
 }
 
 // Fase 2 (dependiente de todos los parámetros geométricos y de silueta)
@@ -866,7 +879,19 @@ export function analyzePortraitFromBase(
     }
   }
   const hairConfidence = hairChecks > 0 ? hairHits / hairChecks : 0;
-  const hasHair = usedMulticlass ? true : hairConfidence > 0.22;
+  let hairPixels = 0;
+  let facePixels = 0;
+  const totalPx = aw * ah;
+  if (usedMulticlass) {
+    for (let i = 0; i < totalPx; i++) {
+      if (zoneMap[i] === ZONE_HAIR) hairPixels++;
+      else if (zoneMap[i] === ZONE_FACE) facePixels++;
+    }
+  }
+  const hairFaceRatio = facePixels > 0 ? hairPixels / facePixels : 0;
+  const hasHair = usedMulticlass
+    ? hairPixels >= Math.max(24, Math.round(totalPx * 0.0025)) && (hairConfidence > 0.12 || hairFaceRatio > 0.08)
+    : hairConfidence > 0.22;
 
   // Contorno exterior de cabello orientado por roll (solo si hay cabello real)
   const hairOuterRaw: Pt[] = [];

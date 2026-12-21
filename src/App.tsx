@@ -3,8 +3,8 @@ import './App.css';
 import { defaultPose, type Pose } from './loomis';
 import { drawGuides, drawPortraitStep } from './render';
 import { detectFaces, getLandmarker, type Detection } from './detector';
-import { segmentPortrait, type MulticlassSegmentation } from './segmenter';
-import { generateOpenSketch, type NeuralSketchMap } from './sketchModel';
+import { resetSegmenter, segmentPortrait, type MulticlassSegmentation } from './segmenter';
+import { disposeSketchWorker, generateOpenSketch, type NeuralSketchMap } from './sketchModel';
 import {
   getPortraitGuidance,
   getYawPitchSummary,
@@ -25,12 +25,12 @@ import {
   DEFAULT_PENCIL_STYLE,
   DEFAULT_SILHOUETTE,
   extractBaseImageData,
+  type BaseImageData,
   type PencilStyle,
   type PortraitModel,
   type SilhouetteSettings,
 } from './portrait';
 
-const MAX_SIDE = 2400; // M11: mantener resolución de trabajo clásica
 const COLORS = [
   { name: 'Azul', value: '#1f6feb' },
   { name: 'Rojo', value: '#e5383b' },
@@ -38,18 +38,47 @@ const COLORS = [
   { name: 'Blanco', value: '#ffffff' },
 ];
 const ACCENT = '#ff7a00';
-const DEBUG = typeof location !== 'undefined' && new URLSearchParams(location.search).has('debug');
+// B6: restringir datos de diagnóstico exclusivamente a desarrollo o build explícito de diagnóstico
+const ENABLE_DEBUG = import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEBUG === '1';
 
 type Tour = 'loomis' | 'retrato';
 type GestureMode = 'guia' | 'vista';
 type PortraitViewMode = 'pasos' | 'desplazar';
 type CropAspect = 'original' | '3:4' | '4:5' | '1:1';
+type PanelTab = 'paso' | 'ajuste' | 'exportar';
+type ModelStatus = 'idle' | 'running' | 'ready' | 'fallback';
+
 interface View { x: number; y: number; z: number }
 interface CropConfig { aspect: CropAspect; zoom: number; offsetX: number; offsetY: number }
+interface NeuralCacheEntry {
+  photo: HTMLCanvasElement;
+  multiclass: MulticlassSegmentation | null;
+  neuralSketch: NeuralSketchMap | null;
+  multiclassStatus: ModelStatus;
+  opensketchStatus: ModelStatus;
+  multiclassError: string;
+  opensketchError: string;
+  multiclassMs: number;
+  opensketchMs: number;
+}
 
 const DEFAULT_CROP: CropConfig = { aspect: 'original', zoom: 1, offsetX: 0, offsetY: 0 };
 
 function clamp(v: number, a: number, b: number) { return Math.max(a, Math.min(b, v)); }
+
+/** A2: resolución adaptativa del lienzo de trabajo para contener consumo de RAM en iPad/móvil. */
+function getMaxWorkSide(): number {
+  if (typeof navigator === 'undefined') return 2400;
+  const nav = navigator as Navigator & { deviceMemory?: number };
+  const mem = typeof nav.deviceMemory === 'number' ? nav.deviceMemory : 8;
+  const ua = nav.userAgent ?? '';
+  const isTouchIOS =
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (/Macintosh/i.test(ua) && typeof navigator.maxTouchPoints === 'number' && navigator.maxTouchPoints > 1);
+  if (mem <= 2) return 1440;
+  if (isTouchIOS || mem <= 4) return 1800;
+  return 2400;
+}
 
 function isIdentityCrop(cfg: CropConfig) {
   return cfg.aspect === 'original' && Math.abs(cfg.zoom - 1) < 1e-4 && Math.abs(cfg.offsetX) < 1e-4 && Math.abs(cfg.offsetY) < 1e-4;
@@ -79,14 +108,17 @@ function computeCropRect(srcW: number, srcH: number, cfg: CropConfig) {
 }
 
 function cropCanvas(src: HTMLCanvasElement, cfg: CropConfig): HTMLCanvasElement {
-  // M5: evitar duplicar el canvas cuando el recorte es idéntico al original
   if (isIdentityCrop(cfg)) return src;
   const r = computeCropRect(src.width, src.height, cfg);
   const c = document.createElement('canvas');
   c.width = r.w;
   c.height = r.h;
   const ctx = c.getContext('2d');
-  if (!ctx) throw new Error('No se pudo crear el lienzo de recorte');
+  if (!ctx) {
+    c.width = 0;
+    c.height = 0;
+    throw new Error('No se pudo crear el lienzo de recorte');
+  }
   ctx.drawImage(src, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
   return c;
 }
@@ -107,19 +139,35 @@ function safeRevoke(url: string | null | undefined, keep?: (string | null | unde
   URL.revokeObjectURL(url);
 }
 
+/** B5: navegación estándar por teclado para patrones ARIA tablist (flechas, Inicio, Fin). */
+function handleTabListKeyDown(e: React.KeyboardEvent<HTMLElement>) {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+  const tabs = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]:not([disabled])'));
+  if (!tabs.length) return;
+  const idx = tabs.indexOf(document.activeElement as HTMLButtonElement);
+  if (idx < 0) return;
+  e.preventDefault();
+  let nextIdx = idx;
+  if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+  else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+  else if (e.key === 'Home') nextIdx = 0;
+  else if (e.key === 'End') nextIdx = tabs.length - 1;
+  tabs[nextIdx].focus();
+  tabs[nextIdx].click();
+}
+
 export default function App() {
-  // Recorrido elegido (separado del modo de gestos guia/vista)
   const [tour, setTour] = useState<Tour>('loomis');
   const [loomisStep, setLoomisStep] = useState(1);
   const [portraitStep, setPortraitStep] = useState(1);
   const [gestureMode, setGestureMode] = useState<GestureMode>('guia');
 
-  // Foto original + encuadre confirmados (mismo encuadre en pantalla, miniaturas y exportaciones)
+  // Foto original + encuadre confirmados
   const [sourcePhoto, setSourcePhoto] = useState<HTMLCanvasElement | null>(null);
   const [sourceUrl, setSourceUrl] = useState<string>('');
   const [cropConfig, setCropConfig] = useState<CropConfig>(DEFAULT_CROP);
 
-  // M2: estado provisional separado del modal de encuadre (cancelar descarta sin tocar lo confirmado)
+  // Estado provisional separado del modal de encuadre
   const [cropModalOpen, setCropModalOpen] = useState(false);
   const [draftSourcePhoto, setDraftSourcePhoto] = useState<HTMLCanvasElement | null>(null);
   const [draftSourceUrl, setDraftSourceUrl] = useState<string>('');
@@ -154,11 +202,14 @@ export default function App() {
   const [view, setView] = useState<View>({ x: 0, y: 0, z: 1 });
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
-  const [panelOpen, setPanelOpen] = useState<'paso' | 'ajuste' | 'exportar'>('paso');
+  const [panelOpen, setPanelOpen] = useState<PanelTab>('paso');
+  const [offlineModelsReady, setOfflineModelsReady] = useState<boolean | null>(null);
+  const [neuralRetryTick, setNeuralRetryTick] = useState(0);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const guideRef = useRef<HTMLCanvasElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const openPhotoBtnRef = useRef<HTMLButtonElement>(null);
   const thumbRefs = useRef<(HTMLCanvasElement | null)[]>([]);
   const scrollCanvasRefs = useRef<(HTMLCanvasElement | null)[]>([]);
   const scrollCardRefs = useRef<(HTMLElement | null)[]>([]);
@@ -167,14 +218,30 @@ export default function App() {
   const confirmCropBtnRef = useRef<HTMLButtonElement>(null);
   const prevFocusRef = useRef<HTMLElement | null>(null);
 
+  // M9: poseRef actualizado sincrónicamente en cada mutación de pose (nunca desfasado tras un gesto)
   const poseRef = useRef<Pose | null>(null);
+  const photoRef = useRef<HTMLCanvasElement | null>(null);
   const portraitStepRef = useRef(portraitStep);
   const programmaticScrollUntilRef = useRef(0);
   const urlsRef = useRef({ photoUrl: '', sourceUrl: '', draftSourceUrl: '' });
 
-  useEffect(() => { poseRef.current = pose; }, [pose]);
+  // M1 & M2: caché WeakMap por identidad de canvas + identificador de generación
+  const neuralCacheRef = useRef(new WeakMap<HTMLCanvasElement, NeuralCacheEntry>());
+  const neuralGenRef = useRef(0);
+
+  const [neuralAssets, setNeuralAssets] = useState<NeuralCacheEntry | null>(null);
+
+  useEffect(() => { photoRef.current = photo; }, [photo]);
   useEffect(() => { portraitStepRef.current = portraitStep; }, [portraitStep]);
   useEffect(() => { urlsRef.current = { photoUrl, sourceUrl, draftSourceUrl }; }, [photoUrl, sourceUrl, draftSourceUrl]);
+
+  // Helper puro para actualizar pose y poseRef de forma síncrona (M9)
+  const updatePose = useCallback((nextOrFn: Pose | null | ((p: Pose | null) => Pose | null), commit = false) => {
+    const next = typeof nextOrFn === 'function' ? nextOrFn(poseRef.current) : nextOrFn;
+    poseRef.current = next;
+    setPose(next);
+    if (commit) setCommittedPose(next);
+  }, []);
 
   const step = tour === 'loomis' ? loomisStep : portraitStep;
   const setStep = useCallback(
@@ -185,15 +252,39 @@ export default function App() {
     [tour]
   );
 
-  // Revocar Object URLs al desmontar
+  // Limpiar URLs y worker al desmontar (A2)
   useEffect(() => {
     return () => {
       const u = urlsRef.current;
       safeRevoke(u.photoUrl);
       safeRevoke(u.sourceUrl);
       safeRevoke(u.draftSourceUrl);
+      disposeSketchWorker();
     };
   }, []);
+
+  // Comprobar si los modelos de Retrato guiado están en caché offline (M4)
+  const checkOfflineModels = useCallback(async () => {
+    if (typeof caches === 'undefined') return false;
+    try {
+      const base = import.meta.env.BASE_URL;
+      const [m1, m2] = await Promise.all([
+        caches.match(base + 'models/opensketch.onnx'),
+        caches.match(base + 'models/selfie_multiclass_256x256.tflite'),
+      ]);
+      return Boolean(m1 && m2);
+    } catch {
+      return false;
+    }
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    checkOfflineModels().then((ready) => {
+      if (alive) setOfflineModelsReady(ready);
+    });
+    return () => { alive = false; };
+  }, [checkOfflineModels]);
 
   // Ocultar mensaje de estado tras unos segundos
   useEffect(() => {
@@ -202,7 +293,7 @@ export default function App() {
     return () => clearTimeout(t);
   }, [status, busy]);
 
-  // Precargar el modelo MediaPipe en segundo plano
+  // Precargar el detector facial de MediaPipe en segundo plano
   useEffect(() => { getLandmarker().catch(() => {}); }, []);
 
   // Evitar zoom de página de Safari con gestos dentro del escenario
@@ -240,7 +331,6 @@ export default function App() {
     return () => ro.disconnect();
   }, [fitView]);
 
-  // Cambiar de recorrido: recuerda el paso de cada uno y protege las guías en Retrato guiado
   const switchTour = (next: Tour) => {
     setTour(next);
     if (next === 'retrato') {
@@ -249,66 +339,97 @@ export default function App() {
     requestAnimationFrame(() => fitView());
   };
 
-  // M12: procesar un encuadre confirmado y publicar imagen + geometría de forma atómica
-  const applyCroppedCanvas = useCallback(async (cropped: HTMLCanvasElement, reuseUrl?: string) => {
-    setBusy(true);
-    setStatus('Buscando la cara…');
+  // M10: publicación completamente atómica de fuente, recorte, URL, detecciones y pose
+  const applyCroppedCanvas = useCallback(
+    async (
+      cropped: HTMLCanvasElement,
+      opts?: {
+        reuseUrl?: string;
+        nextSource?: { photo: HTMLCanvasElement; url: string; cropConfig: CropConfig };
+      }
+    ): Promise<boolean> => {
+      setBusy(true);
+      setStatus('Buscando la cara…');
 
-    let nextPhotoUrl = '';
-    try {
-      nextPhotoUrl = reuseUrl ?? (await canvasToObjectUrl(cropped, 0.92));
-
-      let dets: Detection[] = [];
-      let detectFailed = false;
+      let nextPhotoUrl = '';
       try {
-        dets = await detectFaces(cropped);
+        nextPhotoUrl = opts?.reuseUrl ?? (await canvasToObjectUrl(cropped, 0.92));
+
+        let dets: Detection[] = [];
+        let detectFailed = false;
+        try {
+          dets = await detectFaces(cropped);
+        } catch (e) {
+          console.error(e);
+          detectFailed = true;
+        }
+
+        const nextPose = dets.length ? { ...dets[0].pose } : defaultPose(cropped.width, cropped.height);
+        const nextBasePose = dets.length ? { ...dets[0].pose } : null;
+
+        const prevPhotoUrl = urlsRef.current.photoUrl;
+        const prevSourceUrl = urlsRef.current.sourceUrl;
+
+        // Publicación atómica: fuente + recorte + geometría en un único bloque tras validar todo
+        if (opts?.nextSource) {
+          setSourcePhoto(opts.nextSource.photo);
+          setSourceUrl(opts.nextSource.url);
+          setCropConfig(opts.nextSource.cropConfig);
+          setDraftSourcePhoto(null);
+          setDraftSourceUrl('');
+        }
+
+        // M2: limpiar referencia fuerte previa en neuralAssets al cambiar de foto (incluso en Loomis)
+        const cached = neuralCacheRef.current.get(cropped) ?? null;
+        setNeuralAssets(cached);
+
+        setSilhouette(DEFAULT_SILHOUETTE);
+        setPencil(DEFAULT_PENCIL_STYLE);
+        setComparePhoto(false);
+        setShowConstruction(null);
+        setOnlyNew(false);
+        setLoomisStep(1);
+        setPortraitStep(1);
+        photoRef.current = cropped;
+        setPhoto(cropped);
+        setPhotoUrl(nextPhotoUrl);
+        setDetections(dets);
+        setFaceIdx(0);
+        updatePose(nextPose, true);
+        setBasePose(nextBasePose);
+
+        const keepUrls = [
+          nextPhotoUrl,
+          opts?.nextSource ? opts.nextSource.url : urlsRef.current.sourceUrl,
+          opts?.nextSource ? '' : urlsRef.current.draftSourceUrl,
+        ];
+        safeRevoke(prevPhotoUrl, keepUrls);
+        if (opts?.nextSource) safeRevoke(prevSourceUrl, keepUrls);
+
+        if (detectFailed) {
+          setStatus('No se pudo cargar el detector de caras. Coloca la guía a mano en «Ajuste».');
+        } else if (dets.length > 1) {
+          setStatus('Encontré ' + dets.length + ' caras. Uso la más grande (puedes cambiarla en Ajuste).');
+        } else if (dets.length === 1) {
+          setStatus('Cara encontrada. Ya puedes practicar o ajustar la guía.');
+        } else {
+          setStatus('No encontré ninguna cara. Ajusta la esfera y el giro a mano en «Ajuste».');
+        }
+
+        requestAnimationFrame(() => fitView(cropped));
+        return true;
       } catch (e) {
-        console.error(e);
-        detectFailed = true;
+        if (nextPhotoUrl && nextPhotoUrl !== opts?.reuseUrl) safeRevoke(nextPhotoUrl);
+        setStatus('Error al preparar la foto: ' + (e instanceof Error ? e.message : String(e)));
+        return false;
+      } finally {
+        setBusy(false);
       }
+    },
+    [fitView, updatePose]
+  );
 
-      const nextPose = dets.length ? { ...dets[0].pose } : defaultPose(cropped.width, cropped.height);
-      const nextBasePose = dets.length ? { ...dets[0].pose } : null;
-
-      // Publicación atómica: sin estados intermedios entre foto nueva y geometría anterior
-      const prevPhotoUrl = urlsRef.current.photoUrl;
-      setSilhouette(DEFAULT_SILHOUETTE);
-    setPencil(DEFAULT_PENCIL_STYLE);
-      setComparePhoto(false);
-      setShowConstruction(null);
-      setOnlyNew(false);
-      setLoomisStep(1);
-      setPortraitStep(1);
-      setPhoto(cropped);
-      setPhotoUrl(nextPhotoUrl);
-      setDetections(dets);
-      setFaceIdx(0);
-      setPose(nextPose);
-      setCommittedPose(nextPose);
-      setBasePose(nextBasePose);
-
-      safeRevoke(prevPhotoUrl, [nextPhotoUrl, urlsRef.current.sourceUrl, urlsRef.current.draftSourceUrl]);
-
-      if (detectFailed) {
-        setStatus('No se pudo cargar el detector de caras. Coloca la guía a mano en «Ajuste».');
-      } else if (dets.length > 1) {
-        setStatus('Encontré ' + dets.length + ' caras. Uso la más grande (puedes cambiarla en Ajuste).');
-      } else if (dets.length === 1) {
-        setStatus('Cara encontrada. Ya puedes practicar o ajustar la guía.');
-      } else {
-        setStatus('No encontré ninguna cara. Ajusta la esfera y el giro a mano en «Ajuste».');
-      }
-
-      requestAnimationFrame(() => fitView(cropped));
-    } catch (e) {
-      if (nextPhotoUrl && nextPhotoUrl !== reuseUrl) safeRevoke(nextPhotoUrl);
-      setStatus('Error al preparar la foto: ' + (e instanceof Error ? e.message : String(e)));
-    } finally {
-      setBusy(false);
-    }
-  }, [fitView]);
-
-  // Cargar una foto nueva (M2: usa estado provisional en el modal; M12: revoca ObjectURL en finally)
+  // Cargar una foto nueva
   const loadImage = useCallback(async (src: string, revoke = false, targetTour?: Tour, autoConfirm = false) => {
     setBusy(true);
     setStatus('Cargando foto…');
@@ -320,12 +441,17 @@ export default function App() {
         img.onerror = () => rej(new Error('No se pudo abrir la imagen'));
         img.src = src;
       });
-      const k = Math.min(1, MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
+      const maxSide = getMaxWorkSide();
+      const k = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
       const c = document.createElement('canvas');
       c.width = Math.round(img.naturalWidth * k);
       c.height = Math.round(img.naturalHeight * k);
       const ctx = c.getContext('2d');
-      if (!ctx) throw new Error('No se pudo crear el lienzo para la foto');
+      if (!ctx) {
+        c.width = 0;
+        c.height = 0;
+        throw new Error('No se pudo crear el lienzo para la foto');
+      }
       ctx.drawImage(img, 0, 0, c.width, c.height);
 
       const newSourceUrl = await canvasToObjectUrl(c, 0.92);
@@ -336,13 +462,16 @@ export default function App() {
       }
 
       if (autoConfirm) {
-        const prevSourceUrl = urlsRef.current.sourceUrl;
-        setSourcePhoto(c);
-        setSourceUrl(newSourceUrl);
-        setCropConfig(DEFAULT_CROP);
         setCropModalOpen(false);
-        safeRevoke(prevSourceUrl, [newSourceUrl, urlsRef.current.photoUrl]);
-        await applyCroppedCanvas(c, newSourceUrl);
+        const ok = await applyCroppedCanvas(c, {
+          reuseUrl: newSourceUrl,
+          nextSource: { photo: c, url: newSourceUrl, cropConfig: DEFAULT_CROP },
+        });
+        if (!ok) {
+          c.width = 0;
+          c.height = 0;
+          safeRevoke(newSourceUrl);
+        }
       } else {
         const prevDraftUrl = urlsRef.current.draftSourceUrl;
         prevFocusRef.current = document.activeElement as HTMLElement | null;
@@ -371,47 +500,56 @@ export default function App() {
     setCropModalOpen(true);
   };
 
+  // B4: permitir cancelar siempre (incluso en la primera fotografía) y devolver foco
   const cancelCrop = useCallback(() => {
     const discardedDraftUrl = urlsRef.current.draftSourceUrl;
     setCropModalOpen(false);
     setDraftSourcePhoto(null);
     setDraftSourceUrl('');
     safeRevoke(discardedDraftUrl, [urlsRef.current.sourceUrl, urlsRef.current.photoUrl]);
-    requestAnimationFrame(() => prevFocusRef.current?.focus());
+    requestAnimationFrame(() => {
+      if (prevFocusRef.current && document.contains(prevFocusRef.current)) {
+        prevFocusRef.current.focus();
+      } else {
+        openPhotoBtnRef.current?.focus();
+      }
+    });
   }, []);
 
+  // M10: confirmación de encuadre 100 % atómica (sin modificar sourcePhoto/cropConfig si algo falla)
   const confirmCrop = async () => {
     if (!draftSourcePhoto) return;
-    setCropModalOpen(false);
+    const committedSource = draftSourcePhoto;
+    const committedUrl = draftSourceUrl;
+    const committedCfg = { ...draftCropConfig };
+
+    let cropped: HTMLCanvasElement;
     try {
-      const committedSource = draftSourcePhoto;
-      const committedUrl = draftSourceUrl;
-      const committedCfg = { ...draftCropConfig };
-      const prevSourceUrl = urlsRef.current.sourceUrl;
-
-      setSourcePhoto(committedSource);
-      setSourceUrl(committedUrl);
-      setCropConfig(committedCfg);
-      setDraftSourcePhoto(null);
-      setDraftSourceUrl('');
-      safeRevoke(prevSourceUrl, [committedUrl, urlsRef.current.photoUrl]);
-
-      const cropped = cropCanvas(committedSource, committedCfg);
-      const reuseUrl = cropped === committedSource ? committedUrl : undefined;
-      await applyCroppedCanvas(cropped, reuseUrl);
-      requestAnimationFrame(() => prevFocusRef.current?.focus());
+      cropped = cropCanvas(committedSource, committedCfg);
     } catch (e) {
       setStatus('Error al aplicar el encuadre: ' + (e instanceof Error ? e.message : String(e)));
-      setBusy(false);
+      return;
     }
+
+    setCropModalOpen(false);
+    const reuseUrl = cropped === committedSource ? committedUrl : undefined;
+    const ok = await applyCroppedCanvas(cropped, {
+      reuseUrl,
+      nextSource: { photo: committedSource, url: committedUrl, cropConfig: committedCfg },
+    });
+    if (!ok && cropped !== committedSource) {
+      cropped.width = 0;
+      cropped.height = 0;
+    }
+    requestAnimationFrame(() => prevFocusRef.current?.focus());
   };
 
-  // B3: gestión de foco y tecla Escape en el modal de encuadre
+  // B4: gestión de foco y tecla Escape siempre disponible en el modal de encuadre
   useEffect(() => {
     if (!cropModalOpen) return;
     const t = requestAnimationFrame(() => confirmCropBtnRef.current?.focus());
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && photo) {
+      if (e.key === 'Escape') {
         e.preventDefault();
         cancelCrop();
         return;
@@ -437,7 +575,7 @@ export default function App() {
       cancelAnimationFrame(t);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [cropModalOpen, photo, cancelCrop]);
+  }, [cropModalOpen, cancelCrop]);
 
   const onFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0];
@@ -445,109 +583,148 @@ export default function App() {
     e.target.value = '';
   };
 
-  // A3 & M4: análisis en dos fases, ejecutado SOLO en «Retrato guiado» e invalidado por TODOS los parámetros geométricos
   const rawLandmarks = detections[faceIdx]?.landmarks ?? null;
 
-  const [neuralAssets, setNeuralAssets] = useState<{
-    photo: HTMLCanvasElement;
-    multiclass: MulticlassSegmentation | null;
-    neuralSketch: NeuralSketchMap | null;
-    multiclassStatus: 'running' | 'ready' | 'fallback';
-    opensketchStatus: 'running' | 'ready' | 'fallback';
-    multiclassMs: number;
-    opensketchMs: number;
-  } | null>(null);
-
-  // Ejecutar MediaPipe Selfie Multiclass + opensketch.onnx 100 % en local una sola vez por foto/encuadre
+  // A1, M1, M2, M3: ejecutar MediaPipe Multiclass + opensketch.onnx (en Web Worker) con caché WeakMap y cancelación real
   useEffect(() => {
     if (tour !== 'retrato' || !photo) return;
-    let cancelled = false;
 
-    segmentPortrait(photo).then((seg) => {
-      if (cancelled) return;
-      setNeuralAssets((prev) => {
-        const base =
-          prev && prev.photo === photo
-            ? prev
-            : {
-                photo,
-                multiclass: null,
-                neuralSketch: null,
-                multiclassStatus: 'running' as const,
-                opensketchStatus: 'running' as const,
-                multiclassMs: 0,
-                opensketchMs: 0,
-              };
-        return {
-          ...base,
-          multiclass: seg,
-          multiclassStatus: seg ? 'ready' : 'fallback',
-          multiclassMs: seg?.inferenceMs ?? 0,
-        };
-      });
-    });
+    const existing = neuralCacheRef.current.get(photo);
+    if (
+      existing &&
+      existing.multiclassStatus !== 'running' &&
+      existing.opensketchStatus !== 'running' &&
+      existing.multiclassStatus !== 'idle' &&
+      existing.opensketchStatus !== 'idle'
+    ) {
+      setNeuralAssets(existing);
+      return;
+    }
 
-    generateOpenSketch(photo).then((sk) => {
-      if (cancelled) return;
-      setNeuralAssets((prev) => {
-        const base =
-          prev && prev.photo === photo
-            ? prev
-            : {
-                photo,
-                multiclass: null,
-                neuralSketch: null,
-                multiclassStatus: 'running' as const,
-                opensketchStatus: 'running' as const,
-                multiclassMs: 0,
-                opensketchMs: 0,
-              };
-        return {
-          ...base,
-          neuralSketch: sk,
-          opensketchStatus: sk ? 'ready' : 'fallback',
-          opensketchMs: sk?.inferenceMs ?? 0,
+    let active = true;
+    const gen = ++neuralGenRef.current;
+    const isCurrent = () => active && neuralGenRef.current === gen && photoRef.current === photo;
+
+    const entry: NeuralCacheEntry = existing
+      ? { ...existing }
+      : {
+          photo,
+          multiclass: null,
+          neuralSketch: null,
+          multiclassStatus: 'running',
+          opensketchStatus: 'running',
+          multiclassError: '',
+          opensketchError: '',
+          multiclassMs: 0,
+          opensketchMs: 0,
         };
+    if (entry.multiclassStatus === 'idle') entry.multiclassStatus = 'running';
+    if (entry.opensketchStatus === 'idle') entry.opensketchStatus = 'running';
+
+    neuralCacheRef.current.set(photo, entry);
+    setNeuralAssets({ ...entry });
+
+    if (entry.multiclassStatus === 'running') {
+      segmentPortrait(photo, { isCurrent }).then((res) => {
+        if (!isCurrent() || res.kind === 'cancelled') return;
+        const cur = neuralCacheRef.current.get(photo) ?? entry;
+        const updated: NeuralCacheEntry = {
+          ...cur,
+          multiclass: res.seg,
+          multiclassStatus: res.seg ? 'ready' : 'fallback',
+          multiclassError: res.error ?? '',
+          multiclassMs: res.seg?.inferenceMs ?? 0,
+        };
+        neuralCacheRef.current.set(photo, updated);
+        setNeuralAssets(updated);
+        if (res.seg) checkOfflineModels().then((ready) => setOfflineModelsReady(ready));
       });
-    });
+    }
+
+    if (entry.opensketchStatus === 'running') {
+      generateOpenSketch(photo, { isCurrent }).then((res) => {
+        if (!isCurrent() || res.kind === 'cancelled') return;
+        const cur = neuralCacheRef.current.get(photo) ?? entry;
+        const updated: NeuralCacheEntry = {
+          ...cur,
+          neuralSketch: res.map,
+          opensketchStatus: res.map ? 'ready' : 'fallback',
+          opensketchError: res.error ?? '',
+          opensketchMs: res.map?.inferenceMs ?? 0,
+        };
+        neuralCacheRef.current.set(photo, updated);
+        setNeuralAssets(updated);
+        if (res.map) checkOfflineModels().then((ready) => setOfflineModelsReady(ready));
+      });
+    }
 
     return () => {
-      cancelled = true;
+      active = false;
     };
-  }, [tour, photo]);
+  }, [tour, photo, neuralRetryTick, checkOfflineModels]);
 
-  const activeMulticlass = neuralAssets?.photo === photo ? neuralAssets.multiclass : null;
-  const activeNeuralSketch = neuralAssets?.photo === photo ? neuralAssets.neuralSketch : null;
+  // M3: reintentar modelos fallidos sin recargar la página (reiniciando worker/segmenter)
+  const retryNeuralModels = () => {
+    if (!photo) return;
+    const cur = neuralCacheRef.current.get(photo);
+    if (!cur || cur.multiclassStatus === 'fallback') resetSegmenter();
+    if (!cur || cur.opensketchStatus === 'fallback') disposeSketchWorker();
+    neuralCacheRef.current.delete(photo);
+    setNeuralAssets(null);
+    setNeuralRetryTick((t) => t + 1);
+  };
 
-  const baseImageData = useMemo(() => {
+  const activeNeural = neuralAssets?.photo === photo ? neuralAssets : null;
+  const activeMulticlass = activeNeural?.multiclass ?? null;
+  const activeNeuralSketch = activeNeural?.neuralSketch ?? null;
+  const multiclassStatus: ModelStatus = activeNeural?.multiclassStatus ?? (tour === 'retrato' && photo ? 'running' : 'idle');
+  const opensketchStatus: ModelStatus = activeNeural?.opensketchStatus ?? (tour === 'retrato' && photo ? 'running' : 'idle');
+  const neuralRunning = tour === 'retrato' && Boolean(photo) && (multiclassStatus === 'running' || opensketchStatus === 'running');
+  const neuralDegraded = tour === 'retrato' && Boolean(photo) && (multiclassStatus === 'fallback' || opensketchStatus === 'fallback');
+
+  const baseImageData: BaseImageData | null = useMemo(() => {
     if (tour !== 'retrato' || !photo) return null;
-    return extractBaseImageData(photo);
+    try {
+      return extractBaseImageData(photo);
+    } catch (e) {
+      console.error(e);
+      return null;
+    }
   }, [tour, photo]);
 
   const analysisPose = committedPose ?? pose;
 
   const portraitAnalysis = useMemo(() => {
     if (tour !== 'retrato' || !photo || !baseImageData || !analysisPose) return null;
-    const feats = buildFeatureGeometry(photo.width, photo.height, analysisPose, basePose, rawLandmarks);
-    return analyzePortraitFromBase(
-      baseImageData,
-      analysisPose,
-      feats,
-      {
-        ...DEFAULT_SILHOUETTE,
-        threshold: silhouette.threshold,
-        expand: silhouette.expand,
-      },
-      activeMulticlass
-    );
+    try {
+      const feats = buildFeatureGeometry(photo.width, photo.height, analysisPose, basePose, rawLandmarks);
+      return analyzePortraitFromBase(
+        baseImageData,
+        analysisPose,
+        feats,
+        {
+          ...DEFAULT_SILHOUETTE,
+          threshold: silhouette.threshold,
+          expand: silhouette.expand,
+        },
+        activeMulticlass
+      );
+    } catch (e) {
+      console.error(e);
+      return null;
+    }
   }, [tour, photo, baseImageData, analysisPose, basePose, rawLandmarks, silhouette.threshold, silhouette.expand, activeMulticlass]);
 
   const portraitModel: PortraitModel | null = useMemo(() => {
     if (tour !== 'retrato' || !photo || !pose || !portraitAnalysis) return null;
-    return buildPortraitModel(photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis, activeNeuralSketch, pencil);
+    try {
+      return buildPortraitModel(photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis, activeNeuralSketch, pencil);
+    } catch (e) {
+      console.error(e);
+      return null;
+    }
   }, [tour, photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis, activeNeuralSketch, pencil]);
 
-  // ---------------------------------------------------------------- dibujar lienzo principal (efectos separados: A1 & M4)
   const drawOpts = useMemo(() => ({ color, accent: ACCENT, showHidden, showLabels }), [color, showHidden, showLabels]);
 
   const effectiveShowConstruction = useMemo(() => {
@@ -556,41 +733,44 @@ export default function App() {
     return !spec.hideGuidesByDefault;
   }, [showConstruction, portraitStep]);
 
-  // Efecto exclusivo para «Construcción Loomis» (depende de view.z para grosor de línea constante)
+  // Efecto exclusivo para «Construcción Loomis» (B1: mantener escalado original hasta zoom 0.05)
   useEffect(() => {
     if (tour !== 'loomis') return;
     const c = guideRef.current;
     if (!c || !photo || !pose) return;
     c.width = photo.width;
     c.height = photo.height;
-    const ctx = c.getContext('2d')!;
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
     ctx.clearRect(0, 0, c.width, c.height);
 
+    const zSafe = Math.max(0.05, view.z);
     drawGuides(ctx, pose, {
       ...drawOpts,
       upTo: loomisStep,
       highlight: loomisStep < 9 ? loomisStep : undefined,
-      baseWidth: 2.2 / Math.max(0.2, view.z),
-      fontPx: 14 / Math.max(0.2, view.z),
+      baseWidth: 2.2 / zSafe,
+      fontPx: 14 / zSafe,
     });
-    if (DEBUG && rawLandmarks) {
+    if (ENABLE_DEBUG && rawLandmarks) {
       ctx.fillStyle = '#00e676';
       for (const p of rawLandmarks) {
         ctx.beginPath();
-        ctx.arc(p.x * c.width, p.y * c.height, 1.6 / Math.max(0.2, view.z), 0, 7);
+        ctx.arc(p.x * c.width, p.y * c.height, 1.6 / zSafe, 0, 7);
         ctx.fill();
       }
     }
   }, [tour, photo, pose, loomisStep, drawOpts, view.z, rawLandmarks]);
 
-  // Efecto exclusivo para «Retrato guiado» (A1: incluye portraitView; M4: no depende de view.z)
+  // Efecto exclusivo para «Retrato guiado»
   useEffect(() => {
     if (tour !== 'retrato' || portraitView !== 'pasos') return;
     const c = guideRef.current;
     if (!c || !photo || !portraitModel) return;
     c.width = photo.width;
     c.height = photo.height;
-    const ctx = c.getContext('2d')!;
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
     ctx.clearRect(0, 0, c.width, c.height);
 
     drawPortraitStep(ctx, portraitModel, {
@@ -614,9 +794,9 @@ export default function App() {
     comparePhoto,
   ]);
 
-  // B4: restringir telemetría global a DEV o modo DEBUG
+  // B6: telemetría global únicamente en DEV o build de diagnóstico explícito
   useEffect(() => {
-    if (!import.meta.env.DEV && !DEBUG) return;
+    if (!ENABLE_DEBUG) return;
     if (!photo || !pose) return;
     (window as unknown as Record<string, unknown>).__loomis = {
       tour,
@@ -630,20 +810,20 @@ export default function App() {
       hasLandmarks: Boolean(rawLandmarks),
       features: portraitModel?.features ?? null,
       hasHair: portraitModel?.analysis.hasHair ?? false,
-      neural: neuralAssets?.photo === photo
+      neural: activeNeural
         ? {
-            multiclass: neuralAssets.multiclassStatus,
-            opensketch: neuralAssets.opensketchStatus,
-            multiclassMs: neuralAssets.multiclassMs,
-            opensketchMs: neuralAssets.opensketchMs,
+            multiclass: activeNeural.multiclassStatus,
+            opensketch: activeNeural.opensketchStatus,
+            multiclassMs: activeNeural.multiclassMs,
+            opensketchMs: activeNeural.opensketchMs,
             usedMulticlass: portraitModel?.analysis.usedMulticlass ?? false,
           }
         : null,
       canvasSize: { w: photo.width, h: photo.height },
     };
-  }, [photo, pose, basePose, tour, step, loomisStep, portraitStep, portraitView, detections, rawLandmarks, portraitModel, neuralAssets]);
+  }, [photo, pose, basePose, tour, step, loomisStep, portraitStep, portraitView, detections, rawLandmarks, portraitModel, activeNeural]);
 
-  // Miniaturas (usan el mismo encuadre; resolución compacta 120px para ahorrar memoria en iPad)
+  // Miniaturas (A2: comprobar contexto 2D)
   useEffect(() => {
     if (!photo || !pose) return;
     const t = setTimeout(() => {
@@ -653,7 +833,8 @@ export default function App() {
         const k = 120 / Math.max(photo.width, photo.height);
         c.width = Math.round(photo.width * k);
         c.height = Math.round(photo.height * k);
-        const ctx = c.getContext('2d')!;
+        const ctx = c.getContext('2d');
+        if (!ctx) return;
         if (tour === 'loomis') {
           ctx.fillStyle = '#fff';
           ctx.fillRect(0, 0, c.width, c.height);
@@ -688,7 +869,7 @@ export default function App() {
     return () => clearTimeout(t);
   }, [photo, pose, tour, portraitModel, showThirds]);
 
-  // Vista continua («Desplazar»): renderiza 9 lienzos compactos (~560px max) sin mantener 9 a resolución completa
+  // Vista continua («Desplazar»)
   useEffect(() => {
     if (tour !== 'retrato' || portraitView !== 'desplazar' || !photo || !portraitModel) return;
     let cancelled = false;
@@ -700,18 +881,20 @@ export default function App() {
         const k = Math.min(1, maxScrollSide / Math.max(photo.width, photo.height));
         c.width = Math.round(photo.width * k);
         c.height = Math.round(photo.height * k);
-        const ctx = c.getContext('2d')!;
-        ctx.save();
-        ctx.scale(k, k);
-        drawPortraitStep(ctx, portraitModel, {
-          step: idx + 1,
-          onlyNew,
-          showConstruction: showConstruction ?? !PORTRAIT_STEPS[idx].hideGuidesByDefault,
-          showEraseHints,
-          showThirds,
-          transparentBg: comparePhoto,
-        });
-        ctx.restore();
+        const ctx = c.getContext('2d');
+        if (ctx) {
+          ctx.save();
+          ctx.scale(k, k);
+          drawPortraitStep(ctx, portraitModel, {
+            step: idx + 1,
+            onlyNew,
+            showConstruction: showConstruction ?? !PORTRAIT_STEPS[idx].hideGuidesByDefault,
+            showEraseHints,
+            showThirds,
+            transparentBg: comparePhoto,
+          });
+          ctx.restore();
+        }
       }
       requestAnimationFrame(() => renderOne(idx + 1));
     };
@@ -719,13 +902,12 @@ export default function App() {
     return () => { cancelled = true; };
   }, [tour, portraitView, photo, portraitModel, onlyNew, showConstruction, showEraseHints, showThirds, comparePhoto]);
 
-  // A6: restaurar paso guardado al montar «Desplazar» y rastrear TODAS las tarjetas en un mapa persistente
+  // Restaurar paso guardado al montar «Desplazar»
   useEffect(() => {
     if (tour !== 'retrato' || portraitView !== 'desplazar') return;
     const root = scrollContainerRef.current;
     if (!root) return;
 
-    // Restaurar scroll al paso activo guardado sin que el observador inicial lo pise con el paso 1
     const savedStep = portraitStepRef.current;
     programmaticScrollUntilRef.current = performance.now() + 450;
     const targetCard = scrollCardRefs.current[savedStep - 1];
@@ -786,7 +968,7 @@ export default function App() {
     }
   };
 
-  // ---------------------------------------------------------------- gestos (separados del recorrido)
+  // ---------------------------------------------------------------- gestos (M9: poseRef sincrónico, sin efectos en updaters)
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const lastGesture = useRef<{ mid: [number, number]; dist: number; ang: number } | null>(null);
   const draggingGuideRef = useRef(false);
@@ -817,7 +999,7 @@ export default function App() {
     if (pointers.current.size === 1) {
       const dx = cur.x - prev.x, dy = cur.y - prev.y;
       if (gestureMode === 'guia') {
-        setPose((p) => (p ? { ...p, cx: p.cx + dx / view.z, cy: p.cy + dy / view.z } : p));
+        updatePose((p) => (p ? { ...p, cx: p.cx + dx / view.z, cy: p.cy + dy / view.z } : p), false);
       } else {
         setView((v) => ({ ...v, x: v.x + dx, y: v.y + dy }));
       }
@@ -834,25 +1016,29 @@ export default function App() {
       if (da < -Math.PI) da += 2 * Math.PI;
       const dmx = g.mid[0] - l.mid[0], dmy = g.mid[1] - l.mid[1];
       if (gestureMode === 'guia') {
-        setPose((p) =>
-          p
-            ? {
-                ...p,
-                scale: clamp(p.scale * f, 10, Math.max(photo.width, photo.height)),
-                roll: clamp(p.roll - (da * 180) / Math.PI, -90, 90),
-                cx: p.cx + dmx / view.z,
-                cy: p.cy + dmy / view.z,
-              }
-            : p
+        updatePose(
+          (p) =>
+            p
+              ? {
+                  ...p,
+                  scale: clamp(p.scale * f, 10, Math.max(photo.width, photo.height)),
+                  roll: clamp(p.roll - (da * 180) / Math.PI, -90, 90),
+                  cx: p.cx + dmx / view.z,
+                  cy: p.cy + dmy / view.z,
+                }
+              : p,
+          false
         );
       } else {
-        const st = stageRef.current!.getBoundingClientRect();
-        const mx = g.mid[0] - st.left, my = g.mid[1] - st.top;
-        setView((v) => {
-          const z = clamp(v.z * f, 0.05, 20);
-          const k = z / v.z;
-          return { z, x: mx - (mx - v.x - dmx) * k, y: my - (my - v.y - dmy) * k };
-        });
+        const st = stageRef.current?.getBoundingClientRect();
+        if (st) {
+          const mx = g.mid[0] - st.left, my = g.mid[1] - st.top;
+          setView((v) => {
+            const z = clamp(v.z * f, 0.05, 20);
+            const k = z / v.z;
+            return { z, x: mx - (mx - v.x - dmx) * k, y: my - (my - v.y - dmy) * k };
+          });
+        }
       }
     }
     lastGesture.current = g;
@@ -861,7 +1047,6 @@ export default function App() {
   const onPointerUp = (e: React.PointerEvent) => {
     pointers.current.delete(e.pointerId);
     lastGesture.current = gestureInfo();
-    // A3: al finalizar el gesto de guía, confirmar la pose exacta para recalcular el análisis
     if (pointers.current.size === 0 && draggingGuideRef.current) {
       draggingGuideRef.current = false;
       if (poseRef.current) setCommittedPose({ ...poseRef.current });
@@ -870,16 +1055,15 @@ export default function App() {
 
   const onWheel = (e: React.WheelEvent) => {
     if (!photo) return;
-    const st = stageRef.current!.getBoundingClientRect();
+    const st = stageRef.current?.getBoundingClientRect();
+    if (!st) return;
     const mx = e.clientX - st.left, my = e.clientY - st.top;
     const f = Math.exp(-e.deltaY * 0.0015);
     if (gestureMode === 'guia' && !e.ctrlKey) {
-      setPose((p) => {
-        if (!p) return p;
-        const next = { ...p, scale: clamp(p.scale * f, 10, Math.max(photo.width, photo.height)) };
-        setCommittedPose(next);
-        return next;
-      });
+      updatePose(
+        (p) => (p ? { ...p, scale: clamp(p.scale * f, 10, Math.max(photo.width, photo.height)) } : p),
+        true
+      );
     } else {
       setView((v) => {
         const z = clamp(v.z * f, 0.05, 20);
@@ -889,7 +1073,7 @@ export default function App() {
     }
   };
 
-  // ---------------------------------------------------------------- exportar (M12: try/catch con estado claro)
+  // ---------------------------------------------------------------- exportar (A2 & A3: sin exportaciones provisionales + todo dentro de try)
   const classicStyle = { color, showHidden: false };
 
   const doClassicComposite = async () => {
@@ -926,56 +1110,82 @@ export default function App() {
     } finally { setBusy(false); }
   };
 
-  // A3: garantizar modelo exacto antes de exportar
-  const getExactPortraitModel = (): PortraitModel | null => {
-    if (!photo || !pose) return null;
-    if (portraitModel && committedPose === pose) return portraitModel;
-    const base = baseImageData ?? extractBaseImageData(photo);
-    const feats = buildFeatureGeometry(photo.width, photo.height, pose, basePose, rawLandmarks);
+  // A2 & A3: congelar snapshot exacto y exigir que los modelos neuronales hayan terminado antes de exportar
+  const buildFrozenExportModel = (): { photo: HTMLCanvasElement; model: PortraitModel } | null => {
+    if (!photo || !pose || neuralRunning) return null;
+    const snapPhoto = photo;
+    const snapPose = { ...pose };
+    const snapBasePose = basePose ? { ...basePose } : null;
+    const snapSil = { ...silhouette };
+    const snapPencil = { ...pencil };
+    const snapMulticlass = activeMulticlass;
+    const snapSketch = activeNeuralSketch;
+
+    if (portraitModel && committedPose === pose) {
+      return { photo: snapPhoto, model: portraitModel };
+    }
+    const base = baseImageData ?? extractBaseImageData(snapPhoto);
+    const feats = buildFeatureGeometry(snapPhoto.width, snapPhoto.height, snapPose, snapBasePose, rawLandmarks);
     const exactAnalysis = analyzePortraitFromBase(
       base,
-      pose,
+      snapPose,
       feats,
       {
         ...DEFAULT_SILHOUETTE,
-        threshold: silhouette.threshold,
-        expand: silhouette.expand,
+        threshold: snapSil.threshold,
+        expand: snapSil.expand,
       },
-      activeMulticlass
+      snapMulticlass
     );
-    return buildPortraitModel(photo, pose, basePose, rawLandmarks, silhouette, exactAnalysis, activeNeuralSketch, pencil);
+    return {
+      photo: snapPhoto,
+      model: buildPortraitModel(snapPhoto, snapPose, snapBasePose, rawLandmarks, snapSil, exactAnalysis, snapSketch, snapPencil),
+    };
   };
 
   const doPortraitPng = async () => {
-    const exactModel = getExactPortraitModel();
-    if (!photo || !exactModel) return;
-    setBusy(true); setStatus('Creando PNG del paso ' + portraitStep + '…');
+    if (!photo || !pose) return;
+    if (neuralRunning) {
+      setStatus('Espera un momento a que terminen los modelos neuronales antes de exportar.');
+      return;
+    }
+    const snapStep = portraitStep;
+    const snapOpts = {
+      step: snapStep,
+      onlyNew,
+      showConstruction: effectiveShowConstruction,
+      showEraseHints,
+      showThirds,
+      comparePhoto,
+      compareAlpha,
+    };
+    setBusy(true); setStatus('Creando PNG del paso ' + snapStep + '…');
     try {
-      const b = await portraitStepBlob(photo, exactModel, {
-        step: portraitStep,
-        onlyNew,
-        showConstruction: effectiveShowConstruction,
-        showEraseHints,
-        showThirds,
-        comparePhoto,
-        compareAlpha,
-      });
-      download(b, 'retrato_' + PORTRAIT_STEPS[portraitStep - 1].file + '.png');
-      setStatus('PNG del paso ' + portraitStep + ' listo.');
+      const frozen = buildFrozenExportModel();
+      if (!frozen) throw new Error('El modelo del retrato todavía no está listo.');
+      const b = await portraitStepBlob(frozen.photo, frozen.model, snapOpts);
+      download(b, 'retrato_' + PORTRAIT_STEPS[snapStep - 1].file + '.png');
+      setStatus('PNG del paso ' + snapStep + ' listo.');
     } catch (e) {
       setStatus('No se pudo crear el PNG: ' + (e instanceof Error ? e.message : String(e)));
     } finally { setBusy(false); }
   };
 
   const doPortraitZip = async () => {
-    const exactModel = getExactPortraitModel();
-    if (!photo || !exactModel) return;
+    if (!photo || !pose) return;
+    if (neuralRunning) {
+      setStatus('Espera un momento a que terminen los modelos neuronales antes de exportar el ZIP.');
+      return;
+    }
+    const snapShowThirds = showThirds;
     setBusy(true);
     try {
+      const frozen = buildFrozenExportModel();
+      if (!frozen) throw new Error('El modelo del retrato todavía no está listo.');
       const b = await portraitProcreateZip(
-        photo,
-        exactModel,
-        { showThirds },
+        frozen.photo,
+        frozen.model,
+        { showThirds: snapShowThirds },
         (i, total) => setStatus('Preparando capa ' + i + ' de ' + total + '…')
       );
       download(b, 'retrato_guiado_procreate.zip');
@@ -988,13 +1198,11 @@ export default function App() {
   const autoFit = () => {
     if (detections[faceIdx]) {
       const next = { ...detections[faceIdx].pose };
-      setPose(next);
-      setCommittedPose(next);
+      updatePose(next, true);
       setBasePose(next);
     } else if (photo) {
       const next = defaultPose(photo.width, photo.height);
-      setPose(next);
-      setCommittedPose(next);
+      updatePose(next, true);
     }
   };
 
@@ -1004,22 +1212,15 @@ export default function App() {
     const next = { ...detections[i].pose };
     setSilhouette(DEFAULT_SILHOUETTE);
     setFaceIdx(i);
-    setPose(next);
-    setCommittedPose(next);
+    updatePose(next, true);
     setBasePose(next);
     setStatus('Cambiado a cara ' + (i + 1) + ' de ' + detections.length + '.');
-    // M3: reencuadrar la vista para no dejar fuera al nuevo sujeto si había zoom
     requestAnimationFrame(() => fitView());
   };
 
   const updPose = (k: keyof Pose) => (e: React.ChangeEvent<HTMLInputElement>) => {
     const v = parseFloat(e.target.value);
-    setPose((p) => {
-      if (!p) return p;
-      const next = { ...p, [k]: v };
-      setCommittedPose(next);
-      return next;
-    });
+    updatePose((p) => (p ? { ...p, [k]: v } : p), true);
   };
 
   const classicSp = STEPS[loomisStep - 1];
@@ -1033,6 +1234,7 @@ export default function App() {
     : null;
 
   const cropPreviewRect = draftSourcePhoto ? computeCropRect(draftSourcePhoto.width, draftSourcePhoto.height, draftCropConfig) : null;
+  const licensesHref = import.meta.env.BASE_URL + 'licenses/THIRD_PARTY_NOTICES.txt';
 
   return (
     <div className="app">
@@ -1040,10 +1242,12 @@ export default function App() {
         <div className="brand"><span className="logo" aria-hidden>◐</span> Loomis paso a paso</div>
 
         {photo && (
-          <div className="tour-switch" role="tablist" aria-label="Recorrido">
+          <div className="tour-switch" role="tablist" aria-label="Recorrido" onKeyDown={handleTabListKeyDown}>
             <button
+              id="tab-tour-loomis"
               role="tab"
               aria-selected={tour === 'loomis'}
+              tabIndex={tour === 'loomis' ? 0 : -1}
               className={tour === 'loomis' ? 'on' : ''}
               onClick={() => switchTour('loomis')}
               data-testid="tour-loomis"
@@ -1051,8 +1255,10 @@ export default function App() {
               Construcción Loomis
             </button>
             <button
+              id="tab-tour-retrato"
               role="tab"
               aria-selected={tour === 'retrato'}
+              tabIndex={tour === 'retrato' ? 0 : -1}
               className={tour === 'retrato' ? 'on' : ''}
               onClick={() => switchTour('retrato')}
               data-testid="tour-retrato"
@@ -1075,7 +1281,13 @@ export default function App() {
               Encuadre
             </button>
           )}
-          <button className="btn primary" onClick={() => fileRef.current?.click()} disabled={busy}>
+          <button
+            ref={openPhotoBtnRef}
+            className="btn primary"
+            onClick={() => fileRef.current?.click()}
+            disabled={busy}
+            data-testid="open-photo"
+          >
             {photo ? 'Otra foto' : 'Abrir foto'}
           </button>
         </div>
@@ -1092,6 +1304,10 @@ export default function App() {
           onPointerCancel={tour === 'retrato' && portraitView === 'desplazar' ? undefined : onPointerUp}
           onWheel={tour === 'retrato' && portraitView === 'desplazar' ? undefined : onWheel}
           data-testid="stage"
+          data-multiclass-status={multiclassStatus}
+          data-opensketch-status={opensketchStatus}
+          data-used-multiclass={String(Boolean(portraitModel?.analysis.usedMulticlass))}
+          data-has-hair={String(Boolean(portraitModel?.analysis.hasHair))}
         >
           {!photo && (
             <div className="welcome">
@@ -1109,6 +1325,9 @@ export default function App() {
                   Probar Construcción Loomis (ejemplo)
                 </button>
               </div>
+              <a className="license-link" href={licensesHref} target="_blank" rel="noopener noreferrer">
+                Licencias y avisos de terceros
+              </a>
             </div>
           )}
 
@@ -1145,8 +1364,17 @@ export default function App() {
                     key={ps.step}
                     ref={(el) => { scrollCardRefs.current[idx] = el; }}
                     data-step={ps.step}
+                    tabIndex={0}
+                    role="button"
+                    aria-pressed={portraitStep === ps.step}
                     className={'scroll-card' + (portraitStep === ps.step ? ' active' : '')}
                     onClick={() => setPortraitStep(ps.step)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setPortraitStep(ps.step);
+                      }
+                    }}
                   >
                     <header className="scroll-card-head">
                       <span className="badge">{ps.step}</span>
@@ -1215,14 +1443,44 @@ export default function App() {
 
         {photo && pose && (
           <aside className="panel">
-            <nav className="tabs" role="tablist" aria-label="Panel lateral">
-              <button role="tab" aria-selected={panelOpen === 'paso'} className={panelOpen === 'paso' ? 'on' : ''} onClick={() => setPanelOpen('paso')}>Pasos</button>
-              <button role="tab" aria-selected={panelOpen === 'ajuste'} className={panelOpen === 'ajuste' ? 'on' : ''} onClick={() => setPanelOpen('ajuste')}>Ajuste</button>
-              <button role="tab" aria-selected={panelOpen === 'exportar'} className={panelOpen === 'exportar' ? 'on' : ''} onClick={() => setPanelOpen('exportar')}>Exportar</button>
+            <nav className="tabs" role="tablist" aria-label="Panel lateral" onKeyDown={handleTabListKeyDown}>
+              <button
+                id="tab-panel-paso"
+                role="tab"
+                aria-selected={panelOpen === 'paso'}
+                aria-controls="tabpanel-paso"
+                tabIndex={panelOpen === 'paso' ? 0 : -1}
+                className={panelOpen === 'paso' ? 'on' : ''}
+                onClick={() => setPanelOpen('paso')}
+              >
+                Pasos
+              </button>
+              <button
+                id="tab-panel-ajuste"
+                role="tab"
+                aria-selected={panelOpen === 'ajuste'}
+                aria-controls="tabpanel-ajuste"
+                tabIndex={panelOpen === 'ajuste' ? 0 : -1}
+                className={panelOpen === 'ajuste' ? 'on' : ''}
+                onClick={() => setPanelOpen('ajuste')}
+              >
+                Ajuste
+              </button>
+              <button
+                id="tab-panel-exportar"
+                role="tab"
+                aria-selected={panelOpen === 'exportar'}
+                aria-controls="tabpanel-exportar"
+                tabIndex={panelOpen === 'exportar' ? 0 : -1}
+                className={panelOpen === 'exportar' ? 'on' : ''}
+                onClick={() => setPanelOpen('exportar')}
+              >
+                Exportar
+              </button>
             </nav>
 
             {panelOpen === 'paso' && tour === 'loomis' && (
-              <section className="step-card">
+              <section id="tabpanel-paso" role="tabpanel" aria-labelledby="tab-panel-paso" className="step-card">
                 <h2><span className="badge">{loomisStep}</span> {classicSp.title}</h2>
                 <p>{classicSp.text}</p>
                 <p className="tip">💡 {classicSp.tip}</p>
@@ -1234,13 +1492,34 @@ export default function App() {
             )}
 
             {panelOpen === 'paso' && tour === 'retrato' && portraitGuidance && (
-              <section className="step-card portrait-card">
+              <section id="tabpanel-paso" role="tabpanel" aria-labelledby="tab-panel-paso" className="step-card portrait-card">
                 <div className="step-meta">
                   <span className="pose-pill">{getYawPitchSummary(pose)}</span>
+                  {neuralRunning && (
+                    <span className="info-pill" data-testid="neural-running-pill">Preparando trazos a lápiz…</span>
+                  )}
                   {portraitModel && portraitModel.features.alignmentDrift > 0.25 && (
                     <span className="warn-pill">Guía movida respecto a la foto</span>
                   )}
                 </div>
+
+                {neuralDegraded && (
+                  <div className="degraded-banner" role="status" data-testid="neural-degraded">
+                    <span>
+                      Modo simplificado activo: no se pudo cargar{' '}
+                      {multiclassStatus === 'fallback' && opensketchStatus === 'fallback'
+                        ? 'Multiclass ni OpenSketch'
+                        : multiclassStatus === 'fallback'
+                          ? 'la segmentación Multiclass'
+                          : 'el modelo de línea OpenSketch'}
+                      .
+                    </span>
+                    <button className="btn ghost-sm" onClick={retryNeuralModels} data-testid="retry-neural">
+                      Reintentar modelos
+                    </button>
+                  </div>
+                )}
+
                 <h2><span className="badge">{portraitStep}</span> {portraitSp.title}</h2>
 
                 <div className="practice-chips">
@@ -1336,7 +1615,7 @@ export default function App() {
             )}
 
             {panelOpen === 'ajuste' && (
-              <section className="controls">
+              <section id="tabpanel-ajuste" role="tabpanel" aria-labelledby="tab-panel-ajuste" className="controls">
                 <p className="hint">
                   Con «Zoom / mover» amplías sin mover la guía por accidente. Activa «Mover guía» para arrastrar, pellizcar o ladear la esfera.
                 </p>
@@ -1448,7 +1727,7 @@ export default function App() {
             )}
 
             {panelOpen === 'exportar' && tour === 'loomis' && (
-              <section className="controls">
+              <section id="tabpanel-exportar" role="tabpanel" aria-labelledby="tab-panel-exportar" className="controls">
                 <button className="btn primary big" onClick={doClassicZip} disabled={busy} data-testid="export-classic-zip">
                   Capas para Procreate (ZIP)
                 </button>
@@ -1468,20 +1747,45 @@ export default function App() {
                     <li>Baja la opacidad de la foto y dibuja en una capa nueva, encendiendo los pasos uno a uno.</li>
                   </ol>
                 </details>
+                <hr />
+                <a className="license-link" href={licensesHref} target="_blank" rel="noopener noreferrer">
+                  Licencias y avisos de terceros
+                </a>
               </section>
             )}
 
             {panelOpen === 'exportar' && tour === 'retrato' && (
-              <section className="controls">
-                <button className="btn primary big" onClick={doPortraitZip} disabled={busy} data-testid="export-portrait-zip">
-                  ZIP Retrato para Procreate
+              <section id="tabpanel-exportar" role="tabpanel" aria-labelledby="tab-panel-exportar" className="controls">
+                {neuralRunning && (
+                  <p className="tip" role="status" data-testid="export-wait-notice">
+                    ⏳ Preparando segmentación y trazos neuronales para exportar con la calidad definitiva…
+                  </p>
+                )}
+                {neuralDegraded && (
+                  <div className="degraded-banner" role="status">
+                    <span>Exportación en modo simplificado (un modelo neuronal no respondió).</span>
+                    <button className="btn ghost-sm" onClick={retryNeuralModels}>Reintentar</button>
+                  </div>
+                )}
+                <button
+                  className="btn primary big"
+                  onClick={doPortraitZip}
+                  disabled={busy || neuralRunning}
+                  data-testid="export-portrait-zip"
+                >
+                  {neuralRunning ? 'Preparando trazos para ZIP…' : 'ZIP Retrato para Procreate'}
                 </button>
                 <p className="hint">
                   Incluye la foto recortada, 4 capas auxiliares transparentes (01–04), 5 capas de dibujo y sombreado separadas (05–09), el acabado final sobre blanco y la guía de qué capas apagar.
                 </p>
                 <div className="row-buttons">
-                  <button className="btn" onClick={doPortraitPng} disabled={busy} data-testid="export-portrait-png">
-                    Guardar PNG paso {portraitStep}
+                  <button
+                    className="btn"
+                    onClick={doPortraitPng}
+                    disabled={busy || neuralRunning}
+                    data-testid="export-portrait-png"
+                  >
+                    {neuralRunning ? 'Esperando modelos…' : 'Guardar PNG paso ' + portraitStep}
                   </button>
                 </div>
                 <details open>
@@ -1489,18 +1793,30 @@ export default function App() {
                   <ol>
                     <li>Importa <code>00_foto_referencia.jpg</code> para fijar el tamaño exacto ({photo.width}×{photo.height} px).</li>
                     <li>Inserta las capas 01 a 09 encima; todas encajan al píxel.</li>
-                    <li>Al llegar a la línea limpia (paso 6), apaga <code>01_aux</code> a <code>04_aux</code>; en el acabado final apaga también <code>07_sombra_mapa_3_valores.png</code> para obtener el mismo resultado que <code>10_acabado_final_sobre_blanco.png</code>.</li>
+                    <li>Al llegar a la línea limpia (paso 6), apaga <code>01_aux</code> a <code>04_aux</code>. En el paso 8 deja <code>07_sombra_mapa_3_valores.png</code> al ~45 % y apágala en el paso 9 para reconstruir exactamente <code>10_acabado_final_sobre_blanco.png</code>.</li>
                   </ol>
                 </details>
+                <hr />
+                <div className="panel-footer-meta">
+                  <span className="offline-pill" data-testid="offline-badge">
+                    {offlineModelsReady === true
+                      ? '✓ Modelos de Retrato disponibles sin conexión'
+                      : '☁ Modelos de Retrato se guardan offline al usarlos'}
+                  </span>
+                  <a className="license-link" href={licensesHref} target="_blank" rel="noopener noreferrer">
+                    Licencias y avisos de terceros
+                  </a>
+                </div>
               </section>
             )}
 
-            <div className="thumbs" role="tablist" aria-label="Pasos">
+            <div className="thumbs" role="tablist" aria-label="Pasos" onKeyDown={handleTabListKeyDown}>
               {(tour === 'loomis' ? STEPS : PORTRAIT_STEPS).map((s, i) => (
                 <button
                   key={i}
                   role="tab"
                   aria-selected={step === i + 1}
+                  tabIndex={step === i + 1 ? 0 : -1}
                   className={'thumb ' + (step === i + 1 ? 'on' : '')}
                   onClick={() => jumpToStep(i + 1)}
                   title={s.title}
@@ -1550,7 +1866,7 @@ export default function App() {
             <Slider label="Mover horizontal" min={-1} max={1} step={0.05} value={draftCropConfig.offsetX} onChange={(e) => setDraftCropConfig((c) => ({ ...c, offsetX: parseFloat(e.target.value) }))} digits={2} />
             <Slider label="Mover vertical" min={-1} max={1} step={0.05} value={draftCropConfig.offsetY} onChange={(e) => setDraftCropConfig((c) => ({ ...c, offsetY: parseFloat(e.target.value) }))} digits={2} />
             <div className="row-buttons">
-              {photo && <button className="btn" onClick={cancelCrop} data-testid="cancel-crop">Cancelar</button>}
+              <button className="btn" onClick={cancelCrop} data-testid="cancel-crop">Cancelar</button>
               <button className="btn primary" ref={confirmCropBtnRef} onClick={confirmCrop} data-testid="confirm-crop">Confirmar encuadre</button>
             </div>
           </div>

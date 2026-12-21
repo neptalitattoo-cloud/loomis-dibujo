@@ -2,6 +2,7 @@ import { FaceLandmarker, FilesetResolver } from '@mediapipe/tasks-vision';
 import { anglesFromRotation, fitPose, rotationFromLandmarks, rotationFromMatrix, type Pose } from './loomis';
 
 let landmarkerPromise: Promise<FaceLandmarker> | null = null;
+const ENABLE_DEBUG = import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEBUG === '1';
 
 export function getLandmarker(): Promise<FaceLandmarker> {
   if (!landmarkerPromise) {
@@ -37,7 +38,8 @@ export async function detectFaces(canvas: HTMLCanvasElement): Promise<Detection[
     return { pose: fitPose(lm, W, H, m ? Array.from(m) : undefined), area: (maxx - minx) * (maxy - miny), landmarks: lm.map((p) => ({ x: p.x, y: p.y, z: p.z })) };
   });
   out.sort((a, b) => b.area - a.area);
-  if (import.meta.env.DEV || (typeof location !== 'undefined' && new URLSearchParams(location.search).has('debug'))) {
+  // B6: restringir la exposición de telemetría facial exclusivamente a desarrollo o compilación de diagnóstico
+  if (ENABLE_DEBUG && typeof window !== 'undefined') {
     (window as unknown as Record<string, unknown>).__loomisRaw = res.faceLandmarks.map((lm, i) => ({
       lmk: anglesFromRotation(rotationFromLandmarks(lm, W, H)),
       mat: res.facialTransformationMatrixes?.[i] ? anglesFromRotation(rotationFromMatrix(Array.from(res.facialTransformationMatrixes[i].data))) : null,

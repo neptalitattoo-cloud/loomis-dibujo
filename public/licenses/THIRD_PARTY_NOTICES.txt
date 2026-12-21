@@ -1,0 +1,42 @@
+THIRD-PARTY NOTICES AND LICENSES — Loomis paso a paso
+=====================================================
+
+This application runs 100% locally in the user's browser and redistributes the
+following open-source models and runtime components:
+
+1. MediaPipe Tasks Vision, Face Landmarker & Selfie Multiclass Segmenter
+   - Project: https://github.com/google-ai-edge/mediapipe
+   - Files:
+     * public/mediapipe/wasm/vision_wasm_internal.js
+     * public/mediapipe/wasm/vision_wasm_internal.wasm
+     * public/models/face_landmarker.task
+     * public/models/selfie_multiclass_256x256.tflite
+   - Copyright: Copyright Google LLC / The MediaPipe Authors
+   - License: Apache License, Version 2.0 (see Apache-2.0.txt)
+   - Modifications: Distributed unmodified as provided by Google MediaPipe.
+
+2. Informative Drawings (OpenSketch ONNX FP16)
+   - Original project: https://github.com/carolineec/informative-drawings
+     Caroline Chan, Frédo Durand, Phillip Isola,
+     "Learning to generate line drawings that convey geometry and semantics" (CVPR 2022)
+   - ONNX conversion: https://huggingface.co/ipsilondev/informative-drawings-onnx
+   - File: public/models/opensketch.onnx
+   - Copyright: Copyright (c) 2022 Caroline Chan
+   - License: MIT License (see MIT-informative-drawings.txt)
+
+3. ONNX Runtime Web (onnxruntime-web)
+   - Project: https://github.com/microsoft/onnxruntime
+   - Files:
+     * public/ort/ort-wasm-simd-threaded.mjs
+     * public/ort/ort-wasm-simd-threaded.wasm
+   - Copyright: Copyright (c) Microsoft Corporation
+   - License: MIT License (see MIT-onnxruntime.txt)
+
+4. Sample reference photograph
+   - File: public/ejemplo.jpg
+   - Source: Sally Ride (1984), NASA / Wikimedia Commons — Public Domain.
+
+Full license texts are distributed alongside this notice in:
+  - ./Apache-2.0.txt
+  - ./MIT-informative-drawings.txt
+  - ./MIT-onnxruntime.txt
