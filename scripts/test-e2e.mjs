@@ -189,6 +189,357 @@ async function verifyZipRecomposition(page, zipPath) {
   return { ...res, layer03Size: layer03Buf.length };
 }
 
+async function openDiffusion(browser, viewport, touch = false) {
+  const page = await browser.newPage({ viewport, hasTouch: touch, serviceWorkers: 'block', acceptDownloads: true });
+  const errors = [];
+  const posts = [];
+  const downloads = [];
+  const unexpected = [];
+  let respond;
+  let opensketch = 0;
+  let releaseMask;
+  const maskGate = new Promise(resolve => { releaseMask = resolve; });
+  page.on('pageerror', e => errors.push(e.message));
+  page.on('console', m => {
+    if (m.type() === 'error' && !m.text().startsWith('INFO: Created TensorFlow Lite') &&
+      !(posts.length && !touch && m.text().includes('401 (Unauthorized)'))) errors.push(m.text());
+  });
+
+  // Bloquear todo destino externo no previsto, incluso si cambia una URL por error.
+  const cors = {
+    'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization, content-type',
+    'access-control-allow-methods': 'POST, GET, OPTIONS',
+  };
+  await page.route('**/*', async route => {
+    const req = route.request();
+    const url = req.url();
+    if (url.startsWith(BASE_URL + '/')) {
+      if (url.endsWith('selfie_multiclass_256x256.tflite')) await maskGate;
+      if (url.endsWith('opensketch.onnx')) opensketch++;
+      return route.continue();
+    }
+    if (!/^https?:/.test(url)) return route.continue();
+    if (req.method() === 'OPTIONS') return route.fulfill({ status: 204, headers: cors });
+    if (req.method() === 'GET' && url === 'https://results.test/sketch.png') {
+      downloads.push(req.headers());
+      return route.fulfill({ headers: cors, contentType: 'image/png', body: Buffer.from(png, 'base64') });
+    }
+    if (!respond || req.method() !== 'POST') {
+      unexpected.push(url);
+      return route.abort();
+    }
+    posts.push(req);
+    const reply = await respond();
+    await route.fulfill({ headers: cors, ...reply }).catch(e => {
+      if (!req.failure() && !page.isClosed()) errors.push(e.message);
+    });
+  });
+  await page.goto(BASE_URL + '/', { waitUntil: 'networkidle' });
+  // Las bandas cubren incluso el fondo. Dan un patrón conocido de tres tonos,
+  // bordes finos y textura para medir la máscara sin depender del proveedor.
+  const png = await page.evaluate(() => {
+    const c = document.createElement('canvas');
+    c.width = 560; c.height = 700;
+    const ctx = c.getContext('2d');
+    for (let x = 0; x < c.width; x += 8) {
+      ctx.fillStyle = ['#222', '#999', '#ddd'][(x / 8) % 3];
+      ctx.fillRect(x, 0, 8, c.height);
+    }
+    return c.toDataURL().split(',')[1];
+  });
+  const byId = id => page.getByTestId(id);
+  await byId('try-example-loomis').click();
+  await waitForReady(page);
+  const tabs = page.getByRole('tablist', { name: 'Recorrido' }).getByRole('tab');
+  assert.deepEqual((await tabs.allTextContents()).map(s => s.trim()), ['Construcción Loomis', 'Retrato guiado', 'Difusión IA']);
+  await tabs.first().focus();
+  await page.keyboard.press('End');
+  assert.equal(await tabs.last().getAttribute('aria-selected'), 'true');
+  assert.equal(await tabs.last().getAttribute('aria-controls'), 'tour-content');
+  assert.equal(await page.locator('#tour-content').getAttribute('aria-labelledby'), 'tab-tour-difusion');
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await tabs.first().getAttribute('aria-selected'), 'true');
+  if (touch) await tabs.last().tap();
+  else await page.keyboard.press('ArrowLeft');
+  await page.click('#tab-panel-exportar');
+  const checkBlocked = async () => {
+    for (const type of ['png', 'zip']) assert.equal(await byId('export-diffusion-' + type).isDisabled(), true);
+  };
+  await checkBlocked();
+  releaseMask();
+  await page.waitForSelector('[data-used-multiclass="true"]');
+  assert.equal(await byId('export-diffusion-zip').isDisabled(), true);
+  assert.equal(await byId('export-diffusion-png').isEnabled(), true);
+  await byId('thumb-5').click();
+  const preview = await getCanvasDataUrl(page);
+  await byId('thumb-9').click();
+  await byId('diffusion-preview').waitFor();
+  assert.ok(preview === await getCanvasDataUrl(page), 'Antes de generar se ve el paso 5');
+  assert.equal(opensketch, 0);
+  assert.deepEqual(unexpected, []);
+  assert.equal(posts.length, 0);
+  return {
+    page, byId, posts, downloads, png, checkBlocked,
+    mock(fn) { respond = fn; },
+    async finish() {
+      assert.deepEqual(unexpected, []);
+      assert.deepEqual(errors, []);
+      await page.close();
+    },
+  };
+}
+
+async function testDiffusion(browser) {
+  const { page, byId, posts, downloads, png, mock, checkBlocked, finish } =
+    await openDiffusion(browser, { width: 1280, height: 840 });
+  console.log('✓ Difusión: tres recorridos ARIA, teclado, bloqueo durante Multiclass y vista previa sin peticiones al proveedor');
+  const generate = () => byId('diffusion-generate').click();
+  const waitReady = () => byId('diffusion-ready').waitFor();
+  const key = byId('diffusion-key');
+  const storage = () => page.evaluate(() => JSON.stringify(localStorage));
+  await generate();
+  await page.getByText('Introduce la clave API', { exact: false }).waitFor();
+  await key.fill('openai-prueba');
+  assert.ok(!(await storage()).includes('openai-prueba'));
+  const remember = page.getByLabel('Recordar clave en este dispositivo');
+  await remember.check();
+  assert.ok((await storage()).includes('openai-prueba'));
+  await remember.uncheck();
+  assert.ok(!(await storage()).includes('openai-prueba'));
+  await remember.check();
+  await page.getByText('Borrar clave', { exact: true }).click();
+  assert.equal(await key.inputValue(), '');
+  assert.ok(!(await storage()).includes('openai-prueba'));
+  await key.fill('solo-memoria');
+  mock(() => ({ status: 401, body: 'Unauthorized' }));
+  await generate();
+  await page.getByText(/Clave incorrecta.*401/).waitFor();
+  assert.equal(posts.length, 1);
+  console.log('✓ Difusión: validación, consentimiento y borrado de la clave, HTTP 401');
+
+  let release;
+  mock(() => new Promise(resolve => { release = resolve; }));
+  const posted = page.waitForRequest(req => req.method() === 'POST' && req.url() === 'https://api.openai.com/v1/images/edits');
+  await generate();
+  await posted;
+  await page.click('#tab-panel-exportar');
+  await checkBlocked();
+  await page.click('#tab-panel-paso');
+  await byId('diffusion-cancel').click();
+  await page.getByText('Generación cancelada.').waitFor();
+  release({ json: { data: [{ b64_json: png }] } });
+  assert.equal(await byId('diffusion-ready').count(), 0);
+  console.log('✓ Difusión: bloqueo de PNG y ZIP en vuelo y cancelación limpia');
+
+  mock(() => ({ json: { data: [{ b64_json: png }] } }));
+  await generate();
+  await waitReady();
+  assert.equal(posts.length, 3);
+  const openai = posts.at(-1);
+  assert.equal(openai.url(), 'https://api.openai.com/v1/images/edits');
+  assert.equal(openai.headers().authorization, 'Bearer solo-memoria');
+  const form = await new Response(openai.postDataBuffer(), { headers: { 'Content-Type': openai.headers()['content-type'] } }).formData();
+  assert.equal(form.get('image').type, 'image/png');
+  assert.equal(form.get('image').name, 'portrait.png');
+  assert.equal(form.get('model'), 'gpt-image-1');
+  assert.equal(form.get('input_fidelity'), 'high');
+  assert.equal(form.get('size'), '1024x1536');
+  assert.match(form.get('prompt'), /#FFFFFF/);
+  const steps = new Set();
+  for (const s of [6, 7, 8, 9]) {
+    await byId('thumb-' + s).click();
+    const st = await getCanvasStats(page);
+    assert.ok(st.ink > 500 && st.nonEmpty === st.total);
+    assert.deepEqual([st.width, st.height], [1120, 1400]);
+    steps.add(await getCanvasDataUrl(page));
+    if (s === 7) {
+      const levels = await byId('main-canvas').evaluate(c => {
+        const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+        const values = new Set();
+        for (let i = 0; i < d.length; i += 4) values.add(d[i]);
+        return values.size;
+      });
+      assert.equal(levels, 3);
+    }
+  }
+  assert.equal(steps.size, 4);
+  const original = await getCanvasDataUrl(page);
+  await byId('tour-loomis').click();
+  await byId('tour-difusion').click();
+  await waitReady();
+  assert.ok(original === await getCanvasDataUrl(page));
+  assert.equal(posts.length, 3);
+  console.log('✓ Difusión: OpenAI multipart, cuatro pasos distintos, tres valores y caché al cambiar de recorrido');
+
+  await page.click('#tab-panel-ajuste');
+  for (const [slider, v] of [['line-intensity', '1.5'], ['shading-softness', '1.5'], ['contrast', '1.4']]) {
+    await byId('slider-' + slider).fill(v);
+    assert.ok(original !== await getCanvasDataUrl(page), slider);
+    await byId('reset-pencil').click();
+    assert.ok(original === await getCanvasDataUrl(page), 'Restablecer lápiz');
+  }
+  // Detectar los píxeles de cada zona por separado usando la lámina de bandas,
+  // y comprobar blanco puro en la unión de las cuatro máscaras en todos los pasos.
+  await byId('main-canvas').evaluate(c => {
+    window.readInk = () => c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    window.initialInk = window.readInk();
+    window.excluded = new Uint8Array(c.width * c.height);
+  });
+  for (const zone of ['hair', 'ears', 'neck', 'shoulders']) {
+    await byId('zone-' + zone).uncheck();
+    const count = await page.evaluate(() => {
+      const d = window.readInk();
+      let n = 0;
+      for (let p = 0; p < d.length; p += 4) {
+        if (d[p] === window.initialInk[p]) continue;
+        if (d[p] !== 255 || window.excluded[p / 4]) throw new Error('Recorte de zona no binario o solapado');
+        window.excluded[p / 4] = 1;
+        n++;
+      }
+      return n;
+    });
+    assert.ok(count > 0, 'Sin píxeles en ' + zone);
+    await byId('zone-' + zone).check();
+  }
+  for (const zone of ['hair', 'ears', 'neck', 'shoulders']) await byId('zone-' + zone).uncheck();
+  await byId('slider-contrast').fill('1.4');
+  for (const step of [5, 6, 7, 8, 9]) {
+    await byId('thumb-' + step).click();
+    const residue = await page.evaluate(() => {
+      const d = window.readInk();
+      let n = 0;
+      for (let i = 0; i < window.excluded.length; i++) {
+        const p = i * 4;
+        if (window.excluded[i] && (d[p] !== 255 || d[p + 1] !== 255 || d[p + 2] !== 255 || d[p + 3] !== 255)) n++;
+      }
+      return n;
+    });
+    assert.equal(residue, 0, 'Residuos en paso ' + step);
+  }
+  assert.equal((await getCanvasStats(page, { x: 0.1, y: 0.85, w: 0.8, h: 0.14 })).ink, 0);
+  assert.equal(posts.length, 3);
+  console.log('✓ Difusión: lápiz en vivo, restablecer y cero residuos en las cuatro zonas ocultas');
+  await page.click('#tab-panel-exportar');
+  const download = async type => {
+    const [file] = await Promise.all([page.waitForEvent('download'), byId('export-diffusion-' + type).click()]);
+    return file.path();
+  };
+  const path = await download('zip');
+  const rec = await verifyZipRecomposition(page, path);
+  assert.equal(rec.maxDiff, 0);
+  const exported = await readFile(await download('png'));
+  const samePixels = await byId('main-canvas').evaluate(async (canvas, data) => {
+    const img = new Image();
+    img.src = 'data:image/png;base64,' + data;
+    await img.decode();
+    if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) return false;
+    const c = document.createElement('canvas');
+    c.width = canvas.width;
+    c.height = canvas.height;
+    const ctx = c.getContext('2d');
+    ctx.drawImage(img, 0, 0);
+    const png = ctx.getImageData(0, 0, c.width, c.height).data;
+    const screen = canvas.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+    return png.every((v, i) => v === screen[i]);
+  }, exported.toString('base64'));
+  assert.ok(samePixels, 'PNG igual al lienzo');
+  console.log('✓ Difusión: PNG del lienzo y ZIP de Procreate con maxDiff=0');
+
+  await page.click('#tab-panel-paso');
+  const provider = byId('diffusion-provider');
+  await provider.selectOption('fal');
+  assert.equal(await key.inputValue(), '');
+  await key.fill('fal-prueba');
+  mock(() => ({ json: { images: [{ url: 'https://results.test/sketch.png' }] } }));
+  await generate();
+  await waitReady();
+  const fal = posts.at(-1);
+  assert.equal(fal.url(), 'https://fal.run/fal-ai/flux-pro/kontext');
+  assert.equal(fal.headers().authorization, 'Key fal-prueba');
+  const falBody = fal.postDataJSON();
+  assert.match(falBody.image_url, /^data:image\/png;base64,/);
+  assert.equal(falBody.guidance_scale, 3.5);
+  assert.equal(falBody.num_images, 1);
+  assert.equal(falBody.output_format, 'png');
+  assert.equal(downloads.length, 1);
+  assert.equal(downloads[0].authorization, undefined);
+  console.log('✓ Difusión: fal.ai con URL de resultado y descarga sin credenciales');
+
+  await provider.selectOption('custom');
+  await byId('diffusion-url').fill('https://macbook.test/sketch');
+  await key.fill('token-prueba');
+  await byId('diffusion-style').selectOption('graphite_soft');
+  await byId('diffusion-strength').fill('0.8');
+  assert.equal(posts.length, 4);
+  mock(() => ({ contentType: 'image/png', body: Buffer.from(png, 'base64') }));
+  await generate();
+  await waitReady();
+  const custom = posts.at(-1);
+  assert.equal(custom.url(), 'https://macbook.test/sketch');
+  assert.equal(custom.headers().authorization, 'Bearer token-prueba');
+  const body = custom.postDataJSON();
+  assert.deepEqual([body.width, body.height, body.strength, body.style], [1120, 1400, 0.8, 'graphite_soft']);
+  assert.ok(body.imageBase64.startsWith('iVBOR'));
+  await byId('diffusion-strength').fill('0.85');
+  mock(() => ({ json: { imageBase64: 'data:image/png;base64,' + png } }));
+  await generate();
+  await waitReady();
+  assert.equal(posts.length, 6);
+  assert.ok(!(await storage()).includes('token-prueba'));
+  await byId('diffusion-strength').fill('0.8');
+  await waitReady();
+  assert.equal(posts.length, 6);
+  console.log('✓ Difusión: endpoint propio con PNG directo, JSON imageBase64 y caché por fuerza');
+
+  await byId('diffusion-strength').fill('0.9');
+  mock(() => new Promise(resolve => { release = resolve; }));
+  const changing = page.waitForRequest(req => req.method() === 'POST' && req.url() === 'https://macbook.test/sketch');
+  await generate();
+  await changing;
+  await byId('file').setInputFiles('public/ejemplo.jpg');
+  await byId('confirm-crop').click();
+  await waitForReady(page);
+  release({ json: { imageBase64: png } });
+  await page.waitForSelector('[data-used-multiclass="true"]');
+  assert.equal(await byId('diffusion-ready').count(), 0);
+  await page.click('#tab-panel-paso');
+  assert.equal(await byId('diffusion-generate').isEnabled(), true);
+  assert.equal(posts.length, 7);
+  await finish();
+  console.log('✓ Difusión: cambiar de foto descarta la generación anterior sin enviar otra petición');
+}
+
+async function testDiffusionTouch(browser, width, height) {
+  const { page, byId, mock, png, posts, finish } = await openDiffusion(browser, { width, height }, true);
+  await byId('diffusion-provider').selectOption('custom');
+  await byId('diffusion-url').fill('https://macbook.test/sketch');
+  mock(() => ({ json: { imageBase64: png } }));
+  await byId('diffusion-generate').tap();
+  await byId('diffusion-ready').waitFor();
+  assert.equal(posts.length, 1);
+  assert.ok((await getCanvasStats(page)).ink > 500);
+  const problems = await page.evaluate(() => {
+    const issues = [];
+    const elements = [...document.querySelectorAll('.topbar button, .tabs button, .diffusion input:not([type=checkbox]), .diffusion select')];
+    for (const [i, el] of elements.entries()) {
+      const r = el.getBoundingClientRect();
+      if (r.height < 44 || r.width < 44 || r.left < 0 || r.right > innerWidth || el.scrollWidth > el.clientWidth + 1 && el.tagName === 'BUTTON') {
+        issues.push(el.textContent + ' fuera de límites');
+      }
+      for (const other of elements.slice(i + 1)) {
+        const b = other.getBoundingClientRect();
+        if (el.closest('fieldset') !== other.closest('fieldset')) continue;
+        if (b.left < r.right && b.right > r.left && b.top < r.bottom && b.bottom > r.top) issues.push('Solape: ' + el.textContent);
+      }
+    }
+    if (document.querySelector('.diffusion-card').scrollWidth > document.querySelector('.panel').clientWidth) issues.push('Panel desbordado');
+    return issues;
+  });
+  assert.deepEqual(problems, []);
+  await finish();
+  console.log(`✓ Difusión táctil ${width}×${height}: generación, áreas de 44 px, sin solapes ni errores de consola`);
+}
+
 async function run() {
   const server = await startPreview();
   const browser = await chromium.launch();
@@ -536,6 +887,9 @@ async function run() {
     await pMob.close();
     console.log('✓ Viewport móvil (390×844, hasTouch) OK');
 
+    await testDiffusion(browser);
+    await testDiffusionTouch(browser, 390, 844);
+
     // M12 / M-R7: WebKit iPad (1024×768, hasTouch: true) incluyendo exportación ZIP y recomposición píxel a píxel
     const wkBrowser = await webkit.launch();
     try {
@@ -560,6 +914,7 @@ async function run() {
       const wkRec = await verifyZipRecomposition(wkPage, await wkDl.path());
       assert.equal(wkRec.maxDiff, 0, `WebKit: ZIP debe ser idéntico píxel a píxel (maxDiff=${wkRec.maxDiff})`);
       await wkCtx.close();
+      await testDiffusionTouch(wkBrowser, 1024, 768);
       console.log('✓ WebKit iPad (1024×768, hasTouch): Multiclass + OpenSketch Worker + paso 9 + ZIP maxDiff=0 OK');
     } finally {
       await wkBrowser.close();

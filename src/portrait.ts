@@ -429,7 +429,7 @@ export function buildFeatureGeometry(
   };
 }
 
-function boxBlurFloat(src: Float32Array, w: number, h: number, radius: number): Float32Array {
+export function boxBlurFloat(src: Float32Array, w: number, h: number, radius: number): Float32Array {
   const tmp = new Float32Array(w * h);
   const out = new Float32Array(w * h);
   for (let y = 0; y < h; y++) {
