@@ -85,10 +85,20 @@ async function run() {
     assert.equal(exposedInProd, false, 'B4: window.__loomis no debe exponerse en producción sin ?debug=1');
     console.log('✓ B4: window.__loomis oculto en producción');
 
-    // Abrir con ?debug=1 para inspecciones geométricas
+    // Abrir con ?debug=1 para inspecciones geométricas y validación de Ruta 2 (Multiclass + opensketch.onnx)
     await page.goto(BASE_URL + '/?debug=1', { waitUntil: 'networkidle' });
     await page.click('[data-testid="try-example-retrato"]');
     await waitForReady(page);
+    await page.waitForFunction(() => {
+      const n = window.__loomis?.neural;
+      return n && n.multiclass !== 'running' && n.opensketch !== 'running';
+    }, { timeout: 60000 });
+    await page.waitForTimeout(250);
+    const neuralInfo = await page.evaluate(() => window.__loomis.neural);
+    assert.equal(neuralInfo.multiclass, 'ready', 'Ruta 2: MediaPipe Selfie Multiclass debe ejecutarse en local');
+    assert.equal(neuralInfo.usedMulticlass, true, 'Ruta 2: la máscara semántica multiclasificación debe estar activa');
+    assert.equal(neuralInfo.opensketch, 'ready', 'Ruta 2: opensketch.onnx debe ejecutarse en local con onnxruntime-web');
+    console.log(`✓ Ruta 2: MediaPipe Multiclass (${neuralInfo.multiclassMs}ms) + opensketch.onnx (${neuralInfo.opensketchMs}ms) activos en local`);
 
     // M1: Miniaturas usan object-fit: contain
     const thumbFit = await page.evaluate(() => {

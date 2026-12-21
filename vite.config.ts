@@ -30,7 +30,8 @@ export default defineConfig({
         ],
       },
       workbox: {
-        globPatterns: ['**/*.{js,css,html,png,jpg,wasm,task}'],
+        globPatterns: ['**/*.{js,css,html,png,jpg,wasm,task,tflite,onnx,mjs}'],
+        globIgnores: ['**/assets/ort-wasm*'],
         maximumFileSizeToCacheInBytes: 40 * 1024 * 1024,
         navigateFallback: `${base}index.html`,
       },

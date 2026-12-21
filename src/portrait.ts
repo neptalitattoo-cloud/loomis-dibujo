@@ -1,4 +1,6 @@
 import { apply, rotationFromAngles, SIDE_D, transpose, UNIT, type Pose } from './loomis';
+import { SEG_BG, SEG_BODY_SKIN, SEG_CLOTHES, SEG_FACE_SKIN, SEG_HAIR, type MulticlassSegmentation } from './segmenter';
+import type { NeuralSketchMap } from './sketchModel';
 
 export type Pt = [number, number];
 
@@ -93,6 +95,7 @@ export interface PortraitImageAnalysis {
   scaleX: number;
   scaleY: number;
   hasHair: boolean;
+  usedMulticlass: boolean;
   zoneConfidence: { hair: number; neck: number; shoulders: number };
   mask: Uint8Array;
   faceMask: Uint8Array;
@@ -120,6 +123,7 @@ export interface PortraitModel {
   features: FeatureGeometry;
   analysis: PortraitImageAnalysis;
   silhouette: SilhouetteSettings;
+  neuralSketch?: NeuralSketchMap | null;
 }
 
 const IDX_R_BROW = [70, 63, 105, 66, 107];
@@ -536,7 +540,8 @@ export function analyzePortraitFromBase(
   base: BaseImageData,
   pose: Pose,
   features: FeatureGeometry,
-  sil: SilhouetteSettings
+  sil: SilhouetteSettings,
+  multiclass?: MulticlassSegmentation | null
 ): PortraitImageAnalysis {
   const { aw, ah, scaleX, scaleY, rgba: imgData, lumRaw } = base;
 
@@ -557,105 +562,11 @@ export function analyzePortraitFromBase(
   const leftEarMask = rasterizePolygonMask(features.leftEar, aw, ah, scaleX, scaleY);
   const rightEarMask = rasterizePolygonMask(features.rightEar, aw, ah, scaleX, scaleY);
 
-  // 1. Prototipos de fondo espaciales reales (superior, borde izquierdo, borde derecho)
-  const topSamples: [number, number, number][] = [];
-  const leftSamples: [number, number, number][] = [];
-  const rightSamples: [number, number, number][] = [];
-  const margin = Math.max(4, Math.round(Math.min(aw, ah) * 0.05));
-
-  for (let x = 0; x < aw; x += 3) {
-    for (let y = 0; y < margin; y += 2) {
-      const i = (y * aw + x) * 4;
-      topSamples.push([imgData[i], imgData[i + 1], imgData[i + 2]]);
-    }
-  }
-  const sideMaxY = Math.min(ah, Math.round(chinY + sc * 0.35));
-  for (let y = margin; y < sideMaxY; y += 3) {
-    for (const lx of [2, Math.min(aw - 1, margin)]) {
-      const i = (y * aw + lx) * 4;
-      leftSamples.push([imgData[i], imgData[i + 1], imgData[i + 2]]);
-    }
-    for (const rx of [Math.max(0, aw - margin), aw - 3]) {
-      const i = (y * aw + rx) * 4;
-      rightSamples.push([imgData[i], imgData[i + 1], imgData[i + 2]]);
-    }
-  }
-
-  const medianRGB = (arr: [number, number, number][]): [number, number, number] => {
-    if (!arr.length) return [240, 240, 240];
-    const rs = arr.map((a) => a[0]).sort((a, b) => a - b);
-    const gs = arr.map((a) => a[1]).sort((a, b) => a - b);
-    const bs = arr.map((a) => a[2]).sort((a, b) => a - b);
-    const m = Math.floor(arr.length / 2);
-    return [rs[m], gs[m], bs[m]];
-  };
-
-  const allBg = [...topSamples, ...leftSamples, ...rightSamples];
-  const bgGlobal = medianRGB(allBg);
-  const bgTop = topSamples.length ? medianRGB(topSamples) : bgGlobal;
-  const bgLeft = leftSamples.length ? medianRGB(leftSamples) : bgGlobal;
-  const bgRight = rightSamples.length ? medianRGB(rightSamples) : bgGlobal;
-
-  let bgSpread = 0;
-  for (const s of allBg) {
-    bgSpread += Math.hypot(s[0] - bgGlobal[0], s[1] - bgGlobal[1], s[2] - bgGlobal[2]);
-  }
-  bgSpread = allBg.length ? bgSpread / allBg.length : 18;
-
-  // 2. Máscara de silueta local (cabeza + pelo + orejas + cuello + hombros)
-  let mask: Uint8Array = new Uint8Array(aw * ah);
-  const baseDistThresh = clamp(24 + bgSpread * 0.85 + sil.threshold * 110, 12, 130);
-
   // Coordenada del mentón en el marco orientado de la cabeza
   const chinAlongDown = ((chinX - cx) * downX + (chinY - cy) * downY) / Math.max(1, sc);
 
-  for (let y = 0; y < ah; y++) {
-    for (let x = 0; x < aw; x++) {
-      const i = y * aw + x;
-      const vx = (x - cx) / Math.max(1, sc);
-      const vy = (y - cy) / Math.max(1, sc);
-      // Coordenadas en el marco rotado de la cabeza (lx = derecha, ly = abajo)
-      const lx = vx * rightX + vy * rightY;
-      const ly = vx * downX + vy * downY;
-      const rHead = Math.hypot(lx, ly);
-
-      if (
-        faceMask[i] ||
-        leftEarMask[i] ||
-        rightEarMask[i] ||
-        rHead < 0.90 ||
-        (Math.abs(lx) < 0.48 && ly >= 0 && ly <= chinAlongDown + 0.06)
-      ) {
-        mask[i] = 1;
-        continue;
-      }
-
-      const inHairEnv = (lx * lx) / (1.85 * 1.85) + ((ly + 0.1) * (ly + 0.1)) / (1.85 * 1.85) < 1;
-      const inNeckEnv = ly > chinAlongDown - 0.25 && ly <= chinAlongDown + 0.85 && Math.abs(lx) < 0.72;
-      const inShoulderEnv = ly > chinAlongDown + 0.35 && Math.abs(lx) < 2.4;
-
-      if (!inHairEnv && !inNeckEnv && !inShoulderEnv) continue;
-
-      const idx = i * 4;
-      const r = imgData[idx], g = imgData[idx + 1], b = imgData[idx + 2];
-      const sideProto = x < aw * 0.5 ? bgLeft : bgRight;
-      const dGlobal = Math.hypot(r - bgGlobal[0], g - bgGlobal[1], b - bgGlobal[2]);
-      const dTop = Math.hypot(r - bgTop[0], g - bgTop[1], b - bgTop[2]);
-      const dSide = Math.hypot(r - sideProto[0], g - sideProto[1], b - sideProto[2]);
-      const minDist = Math.min(dGlobal, dTop, dSide);
-
-      const spatialBonus = inNeckEnv ? 12 : inHairEnv ? Math.max(0, (1.55 - rHead) * 18) : 4;
-      if (minDist + spatialBonus > baseDistThresh) {
-        mask[i] = 1;
-      }
-    }
-  }
-
-  mask = morphSmoothMask(mask, aw, ah, 5);
-  mask = morphSmoothMask(mask, aw, ah, 5);
-
-  // Conservar PRIMERO solo la componente conectada a la cabeza (evita incorporar fondo al rellenar huecos)
-  const keepHeadComponent = (src: Uint8Array): Uint8Array => {
+  // Conservar solo la componente conectada a la cabeza (evita incorporar fondo u otras personas)
+  const keepHeadComponent = (srcMask: Uint8Array): Uint8Array => {
     const connected = new Uint8Array(aw * ah);
     const seedX = clamp(Math.round(cx), 1, aw - 2);
     const seedY = clamp(Math.round(cy), 1, ah - 2);
@@ -668,7 +579,7 @@ export function analyzePortraitFromBase(
       const x = cur % aw;
       const nbrs = [cur - 1, cur + 1, cur - aw, cur + aw];
       for (const n of nbrs) {
-        if (n < 0 || n >= aw * ah || connected[n] || !src[n]) continue;
+        if (n < 0 || n >= aw * ah || connected[n] || !srcMask[n]) continue;
         const nx = n % aw;
         if (Math.abs(nx - x) > 1) continue;
         connected[n] = 1;
@@ -678,56 +589,240 @@ export function analyzePortraitFromBase(
     return connected;
   };
 
-  mask = keepHeadComponent(mask);
+  let mask: Uint8Array = new Uint8Array(aw * ah);
+  const zoneMap = new Uint8Array(aw * ah);
+  let usedMulticlass = false;
 
-  // Rellenar únicamente huecos internos acotados dentro de la componente conectada del torso/cuello
-  const maxHoleWidth = Math.round(sc * 1.15);
-  for (let y = clamp(Math.round(chinY), 1, ah - 2); y < ah - 1; y++) {
-    const row = y * aw;
-    let x = 1;
-    while (x < aw - 1) {
-      if (!mask[row + x]) { x++; continue; }
-      // Fin del tramo sólido
-      while (x < aw - 1 && mask[row + x]) x++;
-      const gapStart = x;
-      while (x < aw - 1 && !mask[row + x]) x++;
-      const gapEnd = x;
-      if (gapEnd < aw - 1 && mask[row + gapEnd] && gapEnd - gapStart <= maxHoleWidth) {
-        for (let gx = gapStart; gx < gapEnd; gx++) mask[row + gx] = 1;
+  // 1A. Segmentación semántica real con MediaPipe Selfie Multiclass (6 clases)
+  if (multiclass && multiclass.width > 0 && multiclass.height > 0) {
+    const mw = multiclass.width;
+    const mh = multiclass.height;
+    const cats = multiclass.categories;
+    const segCats = new Uint8Array(aw * ah);
+    let headChecks = 0;
+    let headHits = 0;
+
+    for (let y = 0; y < ah; y++) {
+      const my = Math.min(mh - 1, Math.floor(((y + 0.5) * mh) / ah));
+      const mRow = my * mw;
+      const row = y * aw;
+      for (let x = 0; x < aw; x++) {
+        const mx = Math.min(mw - 1, Math.floor(((x + 0.5) * mw) / aw));
+        const cat = cats[mRow + mx];
+        segCats[row + x] = cat;
+        const dx = (x - cx) / Math.max(1, sc);
+        const dy = (y - cy) / Math.max(1, sc);
+        if (dx * dx + dy * dy < 1.0) {
+          headChecks++;
+          if (cat !== SEG_BG) headHits++;
+        }
+      }
+    }
+
+    // Validar que el segmentador realmente detectó una persona sobre la cabeza seleccionada
+    if (headChecks > 0 && headHits / headChecks > 0.12) {
+      usedMulticlass = true;
+      for (let y = 0; y < ah; y++) {
+        for (let x = 0; x < aw; x++) {
+          const i = y * aw + x;
+          const vx = (x - cx) / Math.max(1, sc);
+          const vy = (y - cy) / Math.max(1, sc);
+          const lx = vx * rightX + vy * rightY;
+          const ly = vx * downX + vy * downY;
+          // Envolvente generosa alrededor del sujeto elegido (evita arrastrar otra persona lejana)
+          const inSubjectEnv =
+            Math.hypot(lx, ly) < 2.25 ||
+            (ly >= -0.4 && Math.abs(lx) < 2.85);
+          if (faceMask[i] || leftEarMask[i] || rightEarMask[i] || (inSubjectEnv && segCats[i] !== SEG_BG)) {
+            mask[i] = 1;
+          }
+        }
+      }
+
+      mask = morphSmoothMask(mask, aw, ah, 5);
+      mask = keepHeadComponent(mask);
+
+      // Respetar ajustes manuales de borde (expand y threshold)
+      const totalMorph = Math.round(sil.expand * 8 - sil.threshold * 4);
+      const morphSteps = Math.min(6, Math.abs(totalMorph));
+      for (let m = 0; m < morphSteps; m++) {
+        mask = morphSmoothMask(mask, aw, ah, totalMorph > 0 ? 2 : 8);
+      }
+      mask = keepHeadComponent(mask);
+
+      // Clasificación semántica de zonas directamente desde las 6 clases de MediaPipe
+      for (let y = 0; y < ah; y++) {
+        for (let x = 0; x < aw; x++) {
+          const i = y * aw + x;
+          if (!mask[i]) continue;
+          const cat = segCats[i];
+          const vx = (x - cx) / Math.max(1, sc);
+          const vy = (y - cy) / Math.max(1, sc);
+          const lx = vx * rightX + vy * rightY;
+          const ly = vx * downX + vy * downY;
+
+          if (faceMask[i]) {
+            zoneMap[i] = cat === SEG_HAIR && ly < -0.15 ? ZONE_HAIR : ZONE_FACE;
+          } else if ((leftEarMask[i] || rightEarMask[i]) && cat !== SEG_HAIR) {
+            zoneMap[i] = ZONE_EAR;
+          } else if (cat === SEG_HAIR) {
+            zoneMap[i] = ZONE_HAIR;
+          } else if (cat === SEG_CLOTHES) {
+            zoneMap[i] = ZONE_CLOTHES;
+          } else if (cat === SEG_FACE_SKIN) {
+            zoneMap[i] = ly > chinAlongDown + 0.08 ? ZONE_NECK : ZONE_FACE;
+          } else if (cat === SEG_BODY_SKIN) {
+            zoneMap[i] = ly > chinAlongDown + 0.68 && Math.abs(lx) > 0.72 ? ZONE_CLOTHES : ZONE_NECK;
+          } else {
+            // SEG_OTHERS (gafas, gorro, accesorios) o borde dilatado
+            if (ly > chinAlongDown + 0.52) zoneMap[i] = ZONE_CLOTHES;
+            else if (ly > chinAlongDown - 0.05 && Math.abs(lx) < 0.62) zoneMap[i] = ZONE_NECK;
+            else if (Math.hypot(lx, ly) < 1.05 && ly > -0.2) zoneMap[i] = ZONE_FACE;
+            else zoneMap[i] = ZONE_HAIR;
+          }
+        }
       }
     }
   }
 
-  const morphSteps = Math.round(Math.abs(sil.expand) * 8);
-  for (let m = 0; m < morphSteps; m++) {
-    mask = morphSmoothMask(mask, aw, ah, sil.expand > 0 ? 2 : 8);
-  }
-  mask = keepHeadComponent(mask);
+  // 1B. Respaldo heurístico local (si no hay segmentación multiclasificación o no hay sujeto humano)
+  if (!usedMulticlass) {
+    const topSamples: [number, number, number][] = [];
+    const leftSamples: [number, number, number][] = [];
+    const rightSamples: [number, number, number][] = [];
+    const margin = Math.max(4, Math.round(Math.min(aw, ah) * 0.05));
 
-  // 3. Clasificación por píxel de zonas (face, hair, ear, neck, clothes)
-  const zoneMap = new Uint8Array(aw * ah);
-  for (let y = 0; y < ah; y++) {
-    for (let x = 0; x < aw; x++) {
-      const i = y * aw + x;
-      if (!mask[i]) continue;
-      if (faceMask[i]) {
-        zoneMap[i] = ZONE_FACE;
-        continue;
+    for (let x = 0; x < aw; x += 3) {
+      for (let y = 0; y < margin; y += 2) {
+        const i = (y * aw + x) * 4;
+        topSamples.push([imgData[i], imgData[i + 1], imgData[i + 2]]);
       }
-      if (leftEarMask[i] || rightEarMask[i]) {
-        zoneMap[i] = ZONE_EAR;
-        continue;
+    }
+    const sideMaxY = Math.min(ah, Math.round(chinY + sc * 0.35));
+    for (let y = margin; y < sideMaxY; y += 3) {
+      for (const lx of [2, Math.min(aw - 1, margin)]) {
+        const i = (y * aw + lx) * 4;
+        leftSamples.push([imgData[i], imgData[i + 1], imgData[i + 2]]);
       }
-      const vx = (x - cx) / Math.max(1, sc);
-      const vy = (y - cy) / Math.max(1, sc);
-      const lx = vx * rightX + vy * rightY;
-      const ly = vx * downX + vy * downY;
-      if (ly > chinAlongDown + 0.52) {
-        zoneMap[i] = ZONE_CLOTHES;
-      } else if (ly > chinAlongDown - 0.05 && Math.abs(lx) < 0.62) {
-        zoneMap[i] = ZONE_NECK;
-      } else {
-        zoneMap[i] = ZONE_HAIR;
+      for (const rx of [Math.max(0, aw - margin), aw - 3]) {
+        const i = (y * aw + rx) * 4;
+        rightSamples.push([imgData[i], imgData[i + 1], imgData[i + 2]]);
+      }
+    }
+
+    const medianRGB = (arr: [number, number, number][]): [number, number, number] => {
+      if (!arr.length) return [240, 240, 240];
+      const rs = arr.map((a) => a[0]).sort((a, b) => a - b);
+      const gs = arr.map((a) => a[1]).sort((a, b) => a - b);
+      const bs = arr.map((a) => a[2]).sort((a, b) => a - b);
+      const m = Math.floor(arr.length / 2);
+      return [rs[m], gs[m], bs[m]];
+    };
+
+    const allBg = [...topSamples, ...leftSamples, ...rightSamples];
+    const bgGlobal = medianRGB(allBg);
+    const bgTop = topSamples.length ? medianRGB(topSamples) : bgGlobal;
+    const bgLeft = leftSamples.length ? medianRGB(leftSamples) : bgGlobal;
+    const bgRight = rightSamples.length ? medianRGB(rightSamples) : bgGlobal;
+
+    let bgSpread = 0;
+    for (const s of allBg) {
+      bgSpread += Math.hypot(s[0] - bgGlobal[0], s[1] - bgGlobal[1], s[2] - bgGlobal[2]);
+    }
+    bgSpread = allBg.length ? bgSpread / allBg.length : 18;
+
+    const baseDistThresh = clamp(24 + bgSpread * 0.85 + sil.threshold * 110, 12, 130);
+
+    for (let y = 0; y < ah; y++) {
+      for (let x = 0; x < aw; x++) {
+        const i = y * aw + x;
+        const vx = (x - cx) / Math.max(1, sc);
+        const vy = (y - cy) / Math.max(1, sc);
+        const lx = vx * rightX + vy * rightY;
+        const ly = vx * downX + vy * downY;
+        const rHead = Math.hypot(lx, ly);
+
+        if (
+          faceMask[i] ||
+          leftEarMask[i] ||
+          rightEarMask[i] ||
+          rHead < 0.90 ||
+          (Math.abs(lx) < 0.48 && ly >= 0 && ly <= chinAlongDown + 0.06)
+        ) {
+          mask[i] = 1;
+          continue;
+        }
+
+        const inHairEnv = (lx * lx) / (1.85 * 1.85) + ((ly + 0.1) * (ly + 0.1)) / (1.85 * 1.85) < 1;
+        const inNeckEnv = ly > chinAlongDown - 0.25 && ly <= chinAlongDown + 0.85 && Math.abs(lx) < 0.72;
+        const inShoulderEnv = ly > chinAlongDown + 0.35 && Math.abs(lx) < 2.4;
+
+        if (!inHairEnv && !inNeckEnv && !inShoulderEnv) continue;
+
+        const idx = i * 4;
+        const r = imgData[idx], g = imgData[idx + 1], b = imgData[idx + 2];
+        const sideProto = x < aw * 0.5 ? bgLeft : bgRight;
+        const dGlobal = Math.hypot(r - bgGlobal[0], g - bgGlobal[1], b - bgGlobal[2]);
+        const dTop = Math.hypot(r - bgTop[0], g - bgTop[1], b - bgTop[2]);
+        const dSide = Math.hypot(r - sideProto[0], g - sideProto[1], b - sideProto[2]);
+        const minDist = Math.min(dGlobal, dTop, dSide);
+
+        const spatialBonus = inNeckEnv ? 12 : inHairEnv ? Math.max(0, (1.55 - rHead) * 18) : 4;
+        if (minDist + spatialBonus > baseDistThresh) {
+          mask[i] = 1;
+        }
+      }
+    }
+
+    mask = morphSmoothMask(mask, aw, ah, 5);
+    mask = morphSmoothMask(mask, aw, ah, 5);
+    mask = keepHeadComponent(mask);
+
+    const maxHoleWidth = Math.round(sc * 1.15);
+    for (let y = clamp(Math.round(chinY), 1, ah - 2); y < ah - 1; y++) {
+      const row = y * aw;
+      let x = 1;
+      while (x < aw - 1) {
+        if (!mask[row + x]) { x++; continue; }
+        while (x < aw - 1 && mask[row + x]) x++;
+        const gapStart = x;
+        while (x < aw - 1 && !mask[row + x]) x++;
+        const gapEnd = x;
+        if (gapEnd < aw - 1 && mask[row + gapEnd] && gapEnd - gapStart <= maxHoleWidth) {
+          for (let gx = gapStart; gx < gapEnd; gx++) mask[row + gx] = 1;
+        }
+      }
+    }
+
+    const morphSteps = Math.round(Math.abs(sil.expand) * 8);
+    for (let m = 0; m < morphSteps; m++) {
+      mask = morphSmoothMask(mask, aw, ah, sil.expand > 0 ? 2 : 8);
+    }
+    mask = keepHeadComponent(mask);
+
+    for (let y = 0; y < ah; y++) {
+      for (let x = 0; x < aw; x++) {
+        const i = y * aw + x;
+        if (!mask[i]) continue;
+        if (faceMask[i]) {
+          zoneMap[i] = ZONE_FACE;
+          continue;
+        }
+        if (leftEarMask[i] || rightEarMask[i]) {
+          zoneMap[i] = ZONE_EAR;
+          continue;
+        }
+        const vx = (x - cx) / Math.max(1, sc);
+        const vy = (y - cy) / Math.max(1, sc);
+        const lx = vx * rightX + vy * rightY;
+        const ly = vx * downX + vy * downY;
+        if (ly > chinAlongDown + 0.52) {
+          zoneMap[i] = ZONE_CLOTHES;
+        } else if (ly > chinAlongDown - 0.05 && Math.abs(lx) < 0.62) {
+          zoneMap[i] = ZONE_NECK;
+        } else {
+          zoneMap[i] = ZONE_HAIR;
+        }
       }
     }
   }
@@ -745,17 +840,17 @@ export function analyzePortraitFromBase(
   const skullContour = smoothPolyline(skullRaw, 2);
 
   let hairHits = 0, hairChecks = 0;
-  for (let a = -150; a <= -30; a += 5) {
+  for (let a = -155; a <= -25; a += 5) {
     const rad = (a * Math.PI) / 180 + rollRad;
-    const sx = Math.round(cx + Math.cos(rad) * sc * 1.12);
-    const sy = Math.round(cy + Math.sin(rad) * sc * 1.12);
+    const sx = Math.round(cx + Math.cos(rad) * sc * 1.08);
+    const sy = Math.round(cy + Math.sin(rad) * sc * 1.08);
     if (sx >= 0 && sx < aw && sy >= 0 && sy < ah) {
       hairChecks++;
-      if (mask[sy * aw + sx]) hairHits++;
+      if (usedMulticlass ? zoneMap[sy * aw + sx] === ZONE_HAIR : mask[sy * aw + sx]) hairHits++;
     }
   }
   const hairConfidence = hairChecks > 0 ? hairHits / hairChecks : 0;
-  const hasHair = hairConfidence > 0.22;
+  const hasHair = usedMulticlass ? true : hairConfidence > 0.22;
 
   // Contorno exterior de cabello orientado por roll (solo si hay cabello real)
   const hairOuterRaw: Pt[] = [];
@@ -766,13 +861,17 @@ export function analyzePortraitFromBase(
       const cos = Math.cos(rad), sin = Math.sin(rad);
       const isLowerSide = localDeg < 195 || localDeg > 345;
       const maxR = isLowerSide ? sc * 1.55 : sc * 1.82;
-      let bestR = sc * 0.98;
-      for (let r = sc * 0.90; r <= maxR; r += 1.5) {
+      let bestR = usedMulticlass ? sc * 0.72 : sc * 0.98;
+      const startR = usedMulticlass ? sc * 0.58 : sc * 0.90;
+      for (let r = startR; r <= maxR; r += 1.5) {
         const px = Math.round(cx + cos * r);
         const py = Math.round(cy + sin * r);
         if (px < 1 || px >= aw - 1 || py < 1 || py >= ah - 1) break;
-        if (mask[py * aw + px]) bestR = r;
-        else if (r > sc * 1.06) break;
+        const inHead = usedMulticlass
+          ? (zoneMap[py * aw + px] === ZONE_HAIR || zoneMap[py * aw + px] === ZONE_FACE)
+          : Boolean(mask[py * aw + px]);
+        if (inHead) bestR = r;
+        else if (r > (usedMulticlass ? sc * 0.78 : sc * 1.06)) break;
       }
       hairOuterRaw.push([(cx + cos * bestR) * scaleX, (cy + sin * bestR) * scaleY]);
     }
@@ -1146,6 +1245,7 @@ export function analyzePortraitFromBase(
     scaleX,
     scaleY,
     hasHair,
+    usedMulticlass,
     zoneConfidence: {
       hair: hairConfidence,
       neck: neckConfidence,
@@ -1174,10 +1274,11 @@ export function analyzePortraitImage(
   photo: HTMLCanvasElement,
   pose: Pose,
   features: FeatureGeometry,
-  sil: SilhouetteSettings
+  sil: SilhouetteSettings,
+  multiclass?: MulticlassSegmentation | null
 ): PortraitImageAnalysis {
   const base = extractBaseImageData(photo);
-  return analyzePortraitFromBase(base, pose, features, sil);
+  return analyzePortraitFromBase(base, pose, features, sil, multiclass);
 }
 
 export function buildPortraitModel(
@@ -1186,7 +1287,8 @@ export function buildPortraitModel(
   basePose: Pose | null,
   rawLandmarks: { x: number; y: number; z: number }[] | null,
   silhouette: SilhouetteSettings,
-  cachedAnalysis?: PortraitImageAnalysis | null
+  cachedAnalysis?: PortraitImageAnalysis | null,
+  neuralSketch?: NeuralSketchMap | null
 ): PortraitModel {
   const features = buildFeatureGeometry(photo.width, photo.height, pose, basePose, rawLandmarks);
   const analysis = cachedAnalysis ?? analyzePortraitImage(photo, pose, features, silhouette);
@@ -1198,5 +1300,6 @@ export function buildPortraitModel(
     features,
     analysis,
     silhouette,
+    neuralSketch: neuralSketch ?? null,
   };
 }

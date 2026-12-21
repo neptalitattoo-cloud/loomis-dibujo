@@ -144,6 +144,137 @@ function applyRoleStyle(ctx: CanvasRenderingContext2D, role: LayerRole, base: nu
 
 const THIRD_KINDS: ReadonlySet<SegmentKind> = new Set(['hairThird', 'noseThird', 'chinThird']);
 
+// Textura procedural determinística de papel prensado en frío (cold-press, 128×128 repetible)
+let cachedPaperGrain: Float32Array | null = null;
+
+function hash2D(x: number, y: number, seed: number): number {
+  let n = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(seed, 1442695041);
+  n = (n ^ (n >>> 13)) >>> 0;
+  n = Math.imul(n, 1274126177) >>> 0;
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+}
+
+function tileableValueNoise(x: number, y: number, period: number, seed: number): number {
+  const gx = ((x % period) + period) % period;
+  const gy = ((y % period) + period) % period;
+  const x0 = Math.floor(gx);
+  const y0 = Math.floor(gy);
+  const x1 = (x0 + 1) % period;
+  const y1 = (y0 + 1) % period;
+  const fx = gx - x0;
+  const fy = gy - y0;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+  const v00 = hash2D(x0, y0, seed);
+  const v10 = hash2D(x1, y0, seed);
+  const v01 = hash2D(x0, y1, seed);
+  const v11 = hash2D(x1, y1, seed);
+  const top = v00 + (v10 - v00) * ux;
+  const bot = v01 + (v11 - v01) * ux;
+  return top + (bot - top) * uy;
+}
+
+function getPaperGrain(): Float32Array {
+  if (cachedPaperGrain) return cachedPaperGrain;
+  const S = 128;
+  const grain = new Float32Array(S * S);
+  for (let y = 0; y < S; y++) {
+    for (let x = 0; x < S; x++) {
+      // Grano grueso de papel de dibujo + fibra media + poro fino de grafito
+      const n1 = tileableValueNoise((x / S) * 16, (y / S) * 16, 16, 11);
+      const n2 = tileableValueNoise((x / S) * 32, (y / S) * 32, 32, 29);
+      const n3 = hash2D(x, y, 73);
+      const combined = n1 * 0.44 + n2 * 0.34 + n3 * 0.22;
+      // Rango [0.54, 1.0]: deja respirar motas blancas del papel en medios tonos
+      grain[y * S + x] = 0.54 + combined * 0.46;
+    }
+  }
+  cachedPaperGrain = grain;
+  return grain;
+}
+
+/** Aplica el diente del papel: más visible en medios tonos, se rellena en sombras profundas */
+function pencilWithPaper(strength: number, gx: number, gy: number, grain: Float32Array): number {
+  const tooth = grain[((gy & 127) << 7) | (gx & 127)];
+  return strength * (tooth + (1 - tooth) * Math.min(1, strength * 0.72));
+}
+
+function sampleMaskBilinear(mask: Uint8Array, aw: number, ah: number, u: number, v: number): number {
+  const fx = u * (aw - 1);
+  const fy = v * (ah - 1);
+  const x0 = Math.max(0, Math.min(aw - 1, Math.floor(fx)));
+  const y0 = Math.max(0, Math.min(ah - 1, Math.floor(fy)));
+  const x1 = Math.min(aw - 1, x0 + 1);
+  const y1 = Math.min(ah - 1, y0 + 1);
+  const tx = fx - x0;
+  const ty = fy - y0;
+  const m00 = mask[y0 * aw + x0];
+  const m10 = mask[y0 * aw + x1];
+  const m01 = mask[y1 * aw + x0];
+  const m11 = mask[y1 * aw + x1];
+  const top = m00 + (m10 - m00) * tx;
+  const bot = m01 + (m11 - m01) * tx;
+  return top + (bot - top) * ty;
+}
+
+function drawMaskedOpenSketch(
+  ctx: CanvasRenderingContext2D,
+  model: PortraitModel,
+  effMask: Uint8Array,
+  opts: {
+    rgb: [number, number, number];
+    minDark: number;
+    gain: number;
+    maxAlpha: number;
+    usePaperTooth: boolean;
+  }
+) {
+  const sketch = model.neuralSketch;
+  if (!sketch) return;
+  const { width: sw, height: sh, darkness } = sketch;
+  const { aw, ah } = model.analysis;
+  const grain = getPaperGrain();
+
+  const off = document.createElement('canvas');
+  off.width = sw;
+  off.height = sh;
+  const octx = off.getContext('2d')!;
+  const id = octx.createImageData(sw, sh);
+  const d = id.data;
+  const [cr, cg, cb] = opts.rgb;
+  const invDenom = 1 / Math.max(0.05, 1 - opts.minDark);
+
+  for (let y = 0; y < sh; y++) {
+    const v = sh > 1 ? y / (sh - 1) : 0;
+    const row = y * sw;
+    for (let x = 0; x < sw; x++) {
+      const raw = darkness[row + x];
+      if (raw <= opts.minDark) continue;
+      const u = sw > 1 ? x / (sw - 1) : 0;
+      const m = sampleMaskBilinear(effMask, aw, ah, u, v);
+      if (m <= 0.06) continue;
+
+      let s = Math.min(1, ((raw - opts.minDark) * invDenom) * opts.gain);
+      if (opts.usePaperTooth) {
+        s = pencilWithPaper(s, x, y, grain);
+      }
+      const alpha = Math.round(Math.min(1, s * m) * opts.maxAlpha);
+      if (alpha <= 1) continue;
+      const p = (row + x) * 4;
+      d[p] = cr;
+      d[p + 1] = cg;
+      d[p + 2] = cb;
+      d[p + 3] = alpha;
+    }
+  }
+  octx.putImageData(id, 0, 0);
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(off, 0, 0, model.width, model.height);
+  ctx.restore();
+}
+
 export function drawPortraitStep(
   ctx: CanvasRenderingContext2D,
   model: PortraitModel,
@@ -301,7 +432,14 @@ export function drawPortraitStep(
 
       case 'silhouette': {
         // Paso 5: silueta exterior del cabello o contorno del cráneo (M7), nacimiento, orejas, cuello y hombros
+        const hasNeuralLine = Boolean(model.neuralSketch && model.features.alignmentDrift < 0.16);
         applyRoleStyle(ctx, item.role, base, 1.05);
+        if (hasNeuralLine && opts.step >= 6) {
+          // En pasos 6-9 opensketch ya aporta el contorno real de cabello, cuello y hombros;
+          // atenuamos suavemente la silueta de paso 5 para no cruzar ni duplicar trazos (conservando equivalencia A5).
+          ctx.globalAlpha *= 0.14;
+          ctx.lineWidth *= 0.7;
+        }
         if (sil.showHair && a.hasHair && a.hairOuterContour.length >= 3) {
           strokePath(ctx, a.hairOuterContour);
         } else if (a.skullContour.length >= 3) {
@@ -330,14 +468,46 @@ export function drawPortraitStep(
       }
 
       case 'clean_line': {
-        // Paso 6: parecido y línea limpia (estilo canónico idéntico en capa individual y en paso 9 — A5)
+        // Paso 6: parecido y línea limpia — opensketch.onnx local enmascarado al sujeto (con respaldo vectorial)
+        const useNeuralLine = Boolean(model.neuralSketch && model.features.alignmentDrift < 0.16);
+
+        if (useNeuralLine) {
+          const effMask = getEffMask();
+          const roleAlpha = item.role === 'new' ? 1.0 : item.role === 'prior' ? 0.94 : 0.34;
+          ctx.save();
+          ctx.globalAlpha = roleAlpha;
+          drawMaskedOpenSketch(ctx, model, effMask, {
+            rgb: [34, 32, 30],
+            minDark: 0.04,
+            gain: 1.08,
+            maxAlpha: 235,
+            usePaperTooth: true,
+          });
+          ctx.restore();
+
+          // Brillos limpios sutiles en ambos ojos (sin duplicar trazos sobre opensketch)
+          if (item.role !== 'dimmed' && item.role !== 'erase') {
+            const drawSubtleCatchlight = (iris: { x: number; y: number; r: number }) => {
+              ctx.save();
+              ctx.globalAlpha = 0.85 * roleAlpha;
+              ctx.fillStyle = '#ffffff';
+              ctx.beginPath();
+              ctx.arc(iris.x - iris.r * 0.28, iris.y - iris.r * 0.26, Math.max(1.2, iris.r * 0.20), 0, Math.PI * 2);
+              ctx.fill();
+              ctx.restore();
+            };
+            drawSubtleCatchlight(f.rightIris);
+            drawSubtleCatchlight(f.leftIris);
+          }
+          break;
+        }
+
+        // Respaldo vectorial clásico si opensketch no está disponible o el usuario desplazó la guía
         applyRoleStyle(ctx, item.role, base, 1.0);
 
-        // Contorno facial / mandíbula limpia
         ctx.lineWidth = base * 1.1;
         strokePath(ctx, f.jawContour);
 
-        // Pómulos sutiles
         ctx.save();
         ctx.globalAlpha *= 0.55;
         ctx.lineWidth = base * 0.7;
@@ -345,16 +515,13 @@ export function drawPortraitStep(
         strokePath(ctx, f.leftCheekbone);
         ctx.restore();
 
-        // Cejas definidas
         ctx.lineWidth = base * 1.35;
         strokePath(ctx, f.rightBrow);
         strokePath(ctx, f.leftBrow);
 
-        // Ojos: párpado superior más marcado, inferior más suave, iris y mirada
         const drawCleanEye = (up: Pt[], lo: Pt[], iris: { x: number; y: number; r: number }) => {
           ctx.lineWidth = base * 1.35;
           strokePath(ctx, up);
-          // Pliegue suave del párpado superior
           const crease: Pt[] = up.slice(1, -1).map(([x, y]) => [x, y - iris.r * 0.65]);
           if (crease.length >= 2) {
             ctx.save();
@@ -366,7 +533,6 @@ export function drawPortraitStep(
           ctx.lineWidth = base * 0.75;
           strokePath(ctx, lo);
 
-          // Iris y mirada (recortado dentro del ojo)
           ctx.save();
           ctx.beginPath();
           ctx.moveTo(up[0][0], up[0][1]);
@@ -384,7 +550,6 @@ export function drawPortraitStep(
           ctx.arc(iris.x, iris.y, iris.r * 0.42, 0, Math.PI * 2);
           ctx.fill();
 
-          // Brillo limpio en el ojo
           ctx.fillStyle = '#ffffff';
           ctx.beginPath();
           ctx.arc(iris.x - iris.r * 0.3, iris.y - iris.r * 0.28, Math.max(1.2, iris.r * 0.24), 0, Math.PI * 2);
@@ -394,7 +559,6 @@ export function drawPortraitStep(
         drawCleanEye(f.rightEyeUpper, f.rightEyeLower, f.rightIris);
         drawCleanEye(f.leftEyeUpper, f.leftEyeLower, f.leftIris);
 
-        // Nariz: puente sutil, aletas y fosas
         ctx.lineWidth = base * 0.72;
         ctx.save();
         ctx.globalAlpha *= 0.65;
@@ -411,7 +575,6 @@ export function drawPortraitStep(
         ctx.ellipse(f.leftNostril[0], f.leftNostril[1], base * 1.35, base * 0.8, -0.2, 0, Math.PI * 2);
         ctx.fill();
 
-        // Labios definidos (grosor consistente entre paso 6 y capa definitiva)
         ctx.lineWidth = base * 0.95;
         strokePath(ctx, f.mouthUpperOuter);
         ctx.lineWidth = base * 0.85;
@@ -419,7 +582,6 @@ export function drawPortraitStep(
         ctx.lineWidth = base * 1.25;
         strokePath(ctx, f.mouthParting);
 
-        // Grupos de mechones en el cabello
         if (sil.showHair && a.hairLocks.length) {
           ctx.save();
           ctx.globalAlpha *= 0.68;
@@ -431,10 +593,11 @@ export function drawPortraitStep(
       }
 
       case 'value_map': {
-        // Paso 7: mapa de 3 valores (luz = blanco, medio tono, sombra) respetando zonas visibles (A4)
+        // Paso 7: mapa de 3 valores (luz = papel blanco, medio tono y sombra con grano de papel — Lu et al.)
         const isStep7 = opts.step === 7;
         const washScale = isStep7 ? 1 : 0.45;
         const effMask = getEffMask();
+        const grain = getPaperGrain();
 
         const off = document.createElement('canvas');
         off.width = a.aw;
@@ -443,15 +606,21 @@ export function drawPortraitStep(
         const id = octx.createImageData(a.aw, a.ah);
         const d = id.data;
 
-        for (let i = 0; i < a.aw * a.ah; i++) {
-          if (!effMask[i]) continue;
-          const band = a.valueBand[i];
-          if (band === 0) continue; // luz = dejar en blanco
-          const p = i * 4;
-          d[p] = 36;
-          d[p + 1] = 40;
-          d[p + 2] = 46;
-          d[p + 3] = Math.round((band === 2 ? 68 : 28) * washScale);
+        for (let y = 0; y < a.ah; y++) {
+          const row = y * a.aw;
+          for (let x = 0; x < a.aw; x++) {
+            const i = row + x;
+            if (!effMask[i]) continue;
+            const band = a.valueBand[i];
+            if (band === 0) continue; // luz = conservar blanco del papel
+            const baseStrength = band === 2 ? 0.34 : 0.14;
+            const textured = pencilWithPaper(baseStrength, x, y, grain);
+            const p = i * 4;
+            d[p] = 38;
+            d[p + 1] = 36;
+            d[p + 2] = 34;
+            d[p + 3] = Math.round(textured * 225 * washScale);
+          }
         }
         octx.putImageData(id, 0, 0);
         ctx.drawImage(off, 0, 0, model.width, model.height);
@@ -465,9 +634,9 @@ export function drawPortraitStep(
             ? a.valueShadowContours
             : extractMarchingContours(a.valueBand, effMask, a.aw, a.ah, 2, a.scaleX, a.scaleY, 2);
 
-          ctx.strokeStyle = '#4c525c';
-          ctx.lineWidth = base * 0.55;
-          ctx.globalAlpha = 0.38;
+          ctx.strokeStyle = '#55514c';
+          ctx.lineWidth = base * 0.52;
+          ctx.globalAlpha = 0.34;
           ctx.beginPath();
           for (const [p0, p1] of midContours) {
             ctx.moveTo(p0[0], p0[1]);
@@ -475,9 +644,9 @@ export function drawPortraitStep(
           }
           ctx.stroke();
 
-          ctx.strokeStyle = '#252930';
-          ctx.lineWidth = base * 0.78;
-          ctx.globalAlpha = 0.62;
+          ctx.strokeStyle = '#2d2a27';
+          ctx.lineWidth = base * 0.72;
+          ctx.globalAlpha = 0.56;
           ctx.beginPath();
           for (const [p0, p1] of shadowContours) {
             ctx.moveTo(p0[0], p0[1]);
@@ -489,8 +658,9 @@ export function drawPortraitStep(
       }
 
       case 'hatching': {
-        // Paso 8: modelado tonal suave + tramas curvas que siguen la forma por zonas (A4, M8, M9)
+        // Paso 8: modelado tonal a grafito con grano de papel prensado en frío + tramas orgánicas que siguen la forma
         const effMask = getEffMask();
+        const grain = getPaperGrain();
 
         const off = document.createElement('canvas');
         off.width = a.aw;
@@ -498,32 +668,44 @@ export function drawPortraitStep(
         const octx = off.getContext('2d')!;
         const id = octx.createImageData(a.aw, a.ah);
         const d = id.data;
-        for (let i = 0; i < a.aw * a.ah; i++) {
-          if (!effMask[i]) continue;
-          const l = a.lumSmooth[i];
-          if (l >= LIGHT_CUT) continue;
-          const t = (LIGHT_CUT - l) / LIGHT_CUT;
-          const p = i * 4;
-          d[p] = 34; d[p + 1] = 37; d[p + 2] = 43;
-          d[p + 3] = Math.round(t * t * 92);
+        for (let y = 0; y < a.ah; y++) {
+          const row = y * a.aw;
+          for (let x = 0; x < a.aw; x++) {
+            const i = row + x;
+            if (!effMask[i]) continue;
+            const l = a.lumSmooth[i];
+            if (l >= LIGHT_CUT) continue;
+            // Curva tonal suave inspirada en Lu et al. que respeta luces limpias
+            const t = (LIGHT_CUT - l) / LIGHT_CUT;
+            const toneStrength = Math.pow(t, 1.55) * 0.48;
+            const textured = pencilWithPaper(toneStrength, x, y, grain);
+            const p = i * 4;
+            d[p] = 33;
+            d[p + 1] = 31;
+            d[p + 2] = 29;
+            d[p + 3] = Math.round(textured * 235);
+          }
         }
         octx.putImageData(id, 0, 0);
         ctx.drawImage(off, 0, 0, model.width, model.height);
 
-        ctx.strokeStyle = '#23262c';
+        // Tramas curvas guiadas por ETF más delicadas para integrarse con el grano del papel
+        ctx.strokeStyle = '#292724';
         for (const h of a.hatches) {
           if (h.tier > 2) continue;
           if (!isZoneAllowed(h.zone, sil)) continue;
-          ctx.globalAlpha = h.alpha;
-          ctx.lineWidth = base * h.weight * 0.68;
+          ctx.globalAlpha = h.alpha * 0.68;
+          ctx.lineWidth = base * h.weight * 0.56;
           strokePath(ctx, h.pts);
         }
         break;
       }
 
       case 'finish': {
-        // Paso 9: sombras más profundas (nivel 3), contraste tonal, bordes afinados y brillos conservados (A4)
+        // Paso 9: acabado a lápiz 4B-6B con grano de papel, acentos opensketch, contraste profundo y brillos nítidos
         const effMask = getEffMask();
+        const grain = getPaperGrain();
+        const useNeuralLine = Boolean(model.neuralSketch && model.features.alignmentDrift < 0.16);
 
         const off = document.createElement('canvas');
         off.width = a.aw;
@@ -531,45 +713,67 @@ export function drawPortraitStep(
         const octx = off.getContext('2d')!;
         const id = octx.createImageData(a.aw, a.ah);
         const d = id.data;
-        for (let i = 0; i < a.aw * a.ah; i++) {
-          if (!effMask[i]) continue;
-          const l = a.lumSmooth[i];
-          if (l >= 0.56) continue;
-          const t = (0.56 - l) / 0.56;
-          const p = i * 4;
-          d[p] = 22; d[p + 1] = 24; d[p + 2] = 29;
-          d[p + 3] = Math.round(t * t * 110);
+        for (let y = 0; y < a.ah; y++) {
+          const row = y * a.aw;
+          for (let x = 0; x < a.aw; x++) {
+            const i = row + x;
+            if (!effMask[i]) continue;
+            const l = a.lumSmooth[i];
+            if (l >= 0.54) continue;
+            const t = (0.54 - l) / 0.54;
+            const deepStrength = Math.pow(t, 1.45) * 0.54;
+            const textured = pencilWithPaper(deepStrength, x, y, grain);
+            const p = i * 4;
+            d[p] = 22;
+            d[p + 1] = 20;
+            d[p + 2] = 19;
+            d[p + 3] = Math.round(textured * 240);
+          }
         }
         octx.putImageData(id, 0, 0);
         ctx.drawImage(off, 0, 0, model.width, model.height);
 
-        // Tramas profundas (tier 3)
-        ctx.strokeStyle = '#15171b';
+        // Pasada de acento 6B de opensketch sobre trazos más expresivos (ojos, mechones, pliegues, fosas)
+        if (useNeuralLine) {
+          drawMaskedOpenSketch(ctx, model, effMask, {
+            rgb: [18, 17, 15],
+            minDark: 0.34,
+            gain: 1.15,
+            maxAlpha: 210,
+            usePaperTooth: false,
+          });
+        }
+
+        // Tramas profundas (tier 3) delicadas en sombras de oclusión
+        ctx.strokeStyle = '#191715';
         for (const h of a.hatches) {
           if (h.tier !== 3) continue;
           if (!isZoneAllowed(h.zone, sil)) continue;
-          ctx.globalAlpha = h.alpha;
-          ctx.lineWidth = base * h.weight * 0.78;
+          ctx.globalAlpha = h.alpha * 0.65;
+          ctx.lineWidth = base * h.weight * 0.62;
           strokePath(ctx, h.pts);
         }
 
-        // Bordes afinados y textura selectiva filtrados por zona visible (A4)
-        ctx.strokeStyle = '#181b20';
-        ctx.globalAlpha = 0.56;
-        ctx.lineWidth = base * 0.78;
-        for (const edge of a.accentEdges) {
-          if (!isZoneAllowed(edge.zone, sil)) continue;
-          strokePath(ctx, edge.pts);
+        // Bordes afinados de respaldo solo si no hay opensketch activo
+        if (!useNeuralLine) {
+          ctx.strokeStyle = '#1c1a18';
+          ctx.globalAlpha = 0.52;
+          ctx.lineWidth = base * 0.72;
+          for (const edge of a.accentEdges) {
+            if (!isZoneAllowed(edge.zone, sil)) continue;
+            strokePath(ctx, edge.pts);
+          }
         }
 
-        // Textura selectiva en ojos (pupilas profundas, borde superior y brillos nítidos)
+        // Refuerzo selectivo en ojos: pupila profunda + brillo blanco nítido
         const finishEye = (up: Pt[], lo: Pt[], iris: { x: number; y: number; r: number }) => {
           ctx.save();
-          ctx.strokeStyle = '#111316';
-          ctx.fillStyle = '#111316';
-          ctx.globalAlpha = 0.96;
-          ctx.lineWidth = base * 1.75;
-          strokePath(ctx, up);
+          if (!useNeuralLine) {
+            ctx.strokeStyle = '#151412';
+            ctx.globalAlpha = 0.94;
+            ctx.lineWidth = base * 1.65;
+            strokePath(ctx, up);
+          }
 
           ctx.beginPath();
           ctx.moveTo(up[0][0], up[0][1]);
@@ -578,46 +782,48 @@ export function drawPortraitStep(
           ctx.closePath();
           ctx.clip();
 
-          // Sombra del párpado sobre el iris
-          ctx.fillStyle = 'rgba(20,22,26,0.42)';
+          // Profundidad sutil del iris y pupila
+          ctx.fillStyle = useNeuralLine ? 'rgba(20,18,16,0.28)' : 'rgba(20,18,16,0.42)';
           ctx.beginPath();
           ctx.arc(iris.x, iris.y, iris.r, 0, Math.PI * 2);
           ctx.fill();
 
-          // Pupila profunda
-          ctx.fillStyle = '#0e1013';
+          ctx.fillStyle = '#121110';
+          ctx.globalAlpha = useNeuralLine ? 0.72 : 0.94;
           ctx.beginPath();
-          ctx.arc(iris.x, iris.y, iris.r * 0.48, 0, Math.PI * 2);
+          ctx.arc(iris.x, iris.y, iris.r * 0.44, 0, Math.PI * 2);
           ctx.fill();
 
-          // Conservación de brillos blancos nítidos
+          // Brillo blanco limpio
+          ctx.globalAlpha = 0.95;
           ctx.fillStyle = '#ffffff';
           ctx.beginPath();
-          ctx.arc(iris.x - iris.r * 0.3, iris.y - iris.r * 0.28, Math.max(1.5, iris.r * 0.26), 0, Math.PI * 2);
+          ctx.arc(iris.x - iris.r * 0.28, iris.y - iris.r * 0.26, Math.max(1.4, iris.r * 0.24), 0, Math.PI * 2);
           ctx.fill();
           ctx.restore();
         };
         finishEye(f.rightEyeUpper, f.rightEyeLower, f.rightIris);
         finishEye(f.leftEyeUpper, f.leftEyeLower, f.leftIris);
 
-        // Acentos profundos en fosas nasales y línea central de los labios
-        ctx.fillStyle = '#14161a';
-        ctx.strokeStyle = '#14161a';
-        ctx.globalAlpha = 0.92;
-        ctx.beginPath();
-        ctx.ellipse(f.rightNostril[0], f.rightNostril[1], base * 1.55, base * 0.9, 0.2, 0, Math.PI * 2);
-        ctx.ellipse(f.leftNostril[0], f.leftNostril[1], base * 1.55, base * 0.9, -0.2, 0, Math.PI * 2);
-        ctx.fill();
+        // Si no hay opensketch activo, reforzar fosas, labios y mechones vectorialmente
+        if (!useNeuralLine) {
+          ctx.fillStyle = '#161513';
+          ctx.strokeStyle = '#161513';
+          ctx.globalAlpha = 0.9;
+          ctx.beginPath();
+          ctx.ellipse(f.rightNostril[0], f.rightNostril[1], base * 1.45, base * 0.85, 0.2, 0, Math.PI * 2);
+          ctx.ellipse(f.leftNostril[0], f.leftNostril[1], base * 1.45, base * 0.85, -0.2, 0, Math.PI * 2);
+          ctx.fill();
 
-        ctx.lineWidth = base * 1.45;
-        strokePath(ctx, f.mouthParting);
+          ctx.lineWidth = base * 1.35;
+          strokePath(ctx, f.mouthParting);
 
-        // Textura selectiva en mechones principales del cabello
-        if (sil.showHair && a.hairLocks.length) {
-          ctx.strokeStyle = '#181a1f';
-          ctx.globalAlpha = 0.72;
-          ctx.lineWidth = base * 0.95;
-          for (const lock of a.hairLocks) strokePath(ctx, lock);
+          if (sil.showHair && a.hairLocks.length) {
+            ctx.strokeStyle = '#1a1816';
+            ctx.globalAlpha = 0.68;
+            ctx.lineWidth = base * 0.9;
+            for (const lock of a.hairLocks) strokePath(ctx, lock);
+          }
         }
         break;
       }

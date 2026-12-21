@@ -3,6 +3,8 @@ import './App.css';
 import { defaultPose, type Pose } from './loomis';
 import { drawGuides, drawPortraitStep } from './render';
 import { detectFaces, getLandmarker, type Detection } from './detector';
+import { segmentPortrait, type MulticlassSegmentation } from './segmenter';
+import { generateOpenSketch, type NeuralSketchMap } from './sketchModel';
 import {
   getPortraitGuidance,
   getYawPitchSummary,
@@ -442,6 +444,77 @@ export default function App() {
   // A3 & M4: análisis en dos fases, ejecutado SOLO en «Retrato guiado» e invalidado por TODOS los parámetros geométricos
   const rawLandmarks = detections[faceIdx]?.landmarks ?? null;
 
+  const [neuralAssets, setNeuralAssets] = useState<{
+    photo: HTMLCanvasElement;
+    multiclass: MulticlassSegmentation | null;
+    neuralSketch: NeuralSketchMap | null;
+    multiclassStatus: 'running' | 'ready' | 'fallback';
+    opensketchStatus: 'running' | 'ready' | 'fallback';
+    multiclassMs: number;
+    opensketchMs: number;
+  } | null>(null);
+
+  // Ejecutar MediaPipe Selfie Multiclass + opensketch.onnx 100 % en local una sola vez por foto/encuadre
+  useEffect(() => {
+    if (tour !== 'retrato' || !photo) return;
+    let cancelled = false;
+
+    segmentPortrait(photo).then((seg) => {
+      if (cancelled) return;
+      setNeuralAssets((prev) => {
+        const base =
+          prev && prev.photo === photo
+            ? prev
+            : {
+                photo,
+                multiclass: null,
+                neuralSketch: null,
+                multiclassStatus: 'running' as const,
+                opensketchStatus: 'running' as const,
+                multiclassMs: 0,
+                opensketchMs: 0,
+              };
+        return {
+          ...base,
+          multiclass: seg,
+          multiclassStatus: seg ? 'ready' : 'fallback',
+          multiclassMs: seg?.inferenceMs ?? 0,
+        };
+      });
+    });
+
+    generateOpenSketch(photo).then((sk) => {
+      if (cancelled) return;
+      setNeuralAssets((prev) => {
+        const base =
+          prev && prev.photo === photo
+            ? prev
+            : {
+                photo,
+                multiclass: null,
+                neuralSketch: null,
+                multiclassStatus: 'running' as const,
+                opensketchStatus: 'running' as const,
+                multiclassMs: 0,
+                opensketchMs: 0,
+              };
+        return {
+          ...base,
+          neuralSketch: sk,
+          opensketchStatus: sk ? 'ready' : 'fallback',
+          opensketchMs: sk?.inferenceMs ?? 0,
+        };
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [tour, photo]);
+
+  const activeMulticlass = neuralAssets?.photo === photo ? neuralAssets.multiclass : null;
+  const activeNeuralSketch = neuralAssets?.photo === photo ? neuralAssets.neuralSketch : null;
+
   const baseImageData = useMemo(() => {
     if (tour !== 'retrato' || !photo) return null;
     return extractBaseImageData(photo);
@@ -452,17 +525,23 @@ export default function App() {
   const portraitAnalysis = useMemo(() => {
     if (tour !== 'retrato' || !photo || !baseImageData || !analysisPose) return null;
     const feats = buildFeatureGeometry(photo.width, photo.height, analysisPose, basePose, rawLandmarks);
-    return analyzePortraitFromBase(baseImageData, analysisPose, feats, {
-      ...DEFAULT_SILHOUETTE,
-      threshold: silhouette.threshold,
-      expand: silhouette.expand,
-    });
-  }, [tour, photo, baseImageData, analysisPose, basePose, rawLandmarks, silhouette.threshold, silhouette.expand]);
+    return analyzePortraitFromBase(
+      baseImageData,
+      analysisPose,
+      feats,
+      {
+        ...DEFAULT_SILHOUETTE,
+        threshold: silhouette.threshold,
+        expand: silhouette.expand,
+      },
+      activeMulticlass
+    );
+  }, [tour, photo, baseImageData, analysisPose, basePose, rawLandmarks, silhouette.threshold, silhouette.expand, activeMulticlass]);
 
   const portraitModel: PortraitModel | null = useMemo(() => {
     if (tour !== 'retrato' || !photo || !pose || !portraitAnalysis) return null;
-    return buildPortraitModel(photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis);
-  }, [tour, photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis]);
+    return buildPortraitModel(photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis, activeNeuralSketch);
+  }, [tour, photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis, activeNeuralSketch]);
 
   // ---------------------------------------------------------------- dibujar lienzo principal (efectos separados: A1 & M4)
   const drawOpts = useMemo(() => ({ color, accent: ACCENT, showHidden, showLabels }), [color, showHidden, showLabels]);
@@ -547,9 +626,18 @@ export default function App() {
       hasLandmarks: Boolean(rawLandmarks),
       features: portraitModel?.features ?? null,
       hasHair: portraitModel?.analysis.hasHair ?? false,
+      neural: neuralAssets?.photo === photo
+        ? {
+            multiclass: neuralAssets.multiclassStatus,
+            opensketch: neuralAssets.opensketchStatus,
+            multiclassMs: neuralAssets.multiclassMs,
+            opensketchMs: neuralAssets.opensketchMs,
+            usedMulticlass: portraitModel?.analysis.usedMulticlass ?? false,
+          }
+        : null,
       canvasSize: { w: photo.width, h: photo.height },
     };
-  }, [photo, pose, basePose, tour, step, loomisStep, portraitStep, portraitView, detections, rawLandmarks, portraitModel]);
+  }, [photo, pose, basePose, tour, step, loomisStep, portraitStep, portraitView, detections, rawLandmarks, portraitModel, neuralAssets]);
 
   // Miniaturas (usan el mismo encuadre; resolución compacta 120px para ahorrar memoria en iPad)
   useEffect(() => {
@@ -840,12 +928,18 @@ export default function App() {
     if (portraitModel && committedPose === pose) return portraitModel;
     const base = baseImageData ?? extractBaseImageData(photo);
     const feats = buildFeatureGeometry(photo.width, photo.height, pose, basePose, rawLandmarks);
-    const exactAnalysis = analyzePortraitFromBase(base, pose, feats, {
-      ...DEFAULT_SILHOUETTE,
-      threshold: silhouette.threshold,
-      expand: silhouette.expand,
-    });
-    return buildPortraitModel(photo, pose, basePose, rawLandmarks, silhouette, exactAnalysis);
+    const exactAnalysis = analyzePortraitFromBase(
+      base,
+      pose,
+      feats,
+      {
+        ...DEFAULT_SILHOUETTE,
+        threshold: silhouette.threshold,
+        expand: silhouette.expand,
+      },
+      activeMulticlass
+    );
+    return buildPortraitModel(photo, pose, basePose, rawLandmarks, silhouette, exactAnalysis, activeNeuralSketch);
   };
 
   const doPortraitPng = async () => {
