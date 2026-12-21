@@ -22,8 +22,10 @@ import {
   analyzePortraitFromBase,
   buildFeatureGeometry,
   buildPortraitModel,
+  DEFAULT_PENCIL_STYLE,
   DEFAULT_SILHOUETTE,
   extractBaseImageData,
+  type PencilStyle,
   type PortraitModel,
   type SilhouetteSettings,
 } from './portrait';
@@ -147,6 +149,7 @@ export default function App() {
   const [comparePhoto, setComparePhoto] = useState(false);
   const [compareAlpha, setCompareAlpha] = useState(0.45);
   const [silhouette, setSilhouette] = useState<SilhouetteSettings>(DEFAULT_SILHOUETTE);
+  const [pencil, setPencil] = useState<PencilStyle>(DEFAULT_PENCIL_STYLE);
 
   const [view, setView] = useState<View>({ x: 0, y: 0, z: 1 });
   const [status, setStatus] = useState('');
@@ -270,6 +273,7 @@ export default function App() {
       // Publicación atómica: sin estados intermedios entre foto nueva y geometría anterior
       const prevPhotoUrl = urlsRef.current.photoUrl;
       setSilhouette(DEFAULT_SILHOUETTE);
+    setPencil(DEFAULT_PENCIL_STYLE);
       setComparePhoto(false);
       setShowConstruction(null);
       setOnlyNew(false);
@@ -540,8 +544,8 @@ export default function App() {
 
   const portraitModel: PortraitModel | null = useMemo(() => {
     if (tour !== 'retrato' || !photo || !pose || !portraitAnalysis) return null;
-    return buildPortraitModel(photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis, activeNeuralSketch);
-  }, [tour, photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis, activeNeuralSketch]);
+    return buildPortraitModel(photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis, activeNeuralSketch, pencil);
+  }, [tour, photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis, activeNeuralSketch, pencil]);
 
   // ---------------------------------------------------------------- dibujar lienzo principal (efectos separados: A1 & M4)
   const drawOpts = useMemo(() => ({ color, accent: ACCENT, showHidden, showLabels }), [color, showHidden, showLabels]);
@@ -939,7 +943,7 @@ export default function App() {
       },
       activeMulticlass
     );
-    return buildPortraitModel(photo, pose, basePose, rawLandmarks, silhouette, exactAnalysis, activeNeuralSketch);
+    return buildPortraitModel(photo, pose, basePose, rawLandmarks, silhouette, exactAnalysis, activeNeuralSketch, pencil);
   };
 
   const doPortraitPng = async () => {
@@ -1372,6 +1376,47 @@ export default function App() {
                 ) : (
                   <>
                     <hr />
+                    <p className="hint"><strong>Acabado a lápiz (pasos 6–9)</strong>: ajusta en vivo la fuerza del grafito, el esfumino y el contraste para esta foto.</p>
+                    <Slider
+                      label="Intensidad de línea"
+                      min={0.5}
+                      max={1.5}
+                      step={0.05}
+                      value={pencil.lineIntensity}
+                      onChange={(e) => setPencil((p) => ({ ...p, lineIntensity: parseFloat(e.target.value) }))}
+                      percent
+                      testId="slider-line-intensity"
+                    />
+                    <Slider
+                      label="Suavidad del sombreado"
+                      min={0.5}
+                      max={1.5}
+                      step={0.05}
+                      value={pencil.shadingSoftness}
+                      onChange={(e) => setPencil((p) => ({ ...p, shadingSoftness: parseFloat(e.target.value) }))}
+                      percent
+                      testId="slider-shading-softness"
+                    />
+                    <Slider
+                      label="Contraste"
+                      min={0.6}
+                      max={1.4}
+                      step={0.05}
+                      value={pencil.contrast}
+                      onChange={(e) => setPencil((p) => ({ ...p, contrast: parseFloat(e.target.value) }))}
+                      percent
+                      testId="slider-contrast"
+                    />
+                    <div className="row-buttons">
+                      <button
+                        className="btn"
+                        data-testid="reset-pencil"
+                        onClick={() => setPencil(DEFAULT_PENCIL_STYLE)}
+                      >
+                        Restablecer lápiz
+                      </button>
+                    </div>
+                    <hr />
                     <p className="hint"><strong>Silueta y zonas (pasos 5–9)</strong>: ajusta si el cabello o la ropa se confunden con el fondo, u oculta zonas fuera de plano.</p>
                     <Slider
                       label="Separación del fondo"
@@ -1515,12 +1560,12 @@ export default function App() {
   );
 }
 
-function Slider(p: { label: string; min: number; max: number; step: number; value: number; onChange: (e: React.ChangeEvent<HTMLInputElement>) => void; unit?: string; percent?: boolean; digits?: number }) {
+function Slider(p: { label: string; min: number; max: number; step: number; value: number; onChange: (e: React.ChangeEvent<HTMLInputElement>) => void; unit?: string; percent?: boolean; digits?: number; testId?: string }) {
   const shown = p.percent ? Math.round(p.value * 100) + ' %' : p.value.toFixed(p.digits ?? 0) + (p.unit ?? '');
   return (
     <label className="slider">
       <span className="slider-head"><span>{p.label}</span><b>{shown}</b></span>
-      <input type="range" min={p.min} max={p.max} step={p.step} value={p.value} onChange={p.onChange} />
+      <input type="range" data-testid={p.testId} min={p.min} max={p.max} step={p.step} value={p.value} onChange={p.onChange} />
     </label>
   );
 }

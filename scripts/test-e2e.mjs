@@ -220,7 +220,25 @@ async function run() {
     await page.waitForTimeout(200);
     console.log(`✓ A4: sin sombras residuales al ocultar Hombros/ropa (${lowerBefore.ink} -> ${lowerAfter.ink} px)`);
 
-    // A5 & B2: Exportar ZIP Retrato y comprobar equivalencia píxel a píxel de 05+06+08+09 sobre blanco vs 10_acabado_final_sobre_blanco.png
+    // Controles en vivo de acabado a lápiz (intensidad de línea, suavidad del sombreado, contraste)
+    const step9BeforeSliders = await getCanvasDataUrl(page);
+    await page.evaluate(() => {
+      const setRange = (sel, val) => {
+        const input = document.querySelector(sel);
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setter.call(input, String(val));
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      setRange('[data-testid="slider-line-intensity"]', 1.3);
+      setRange('[data-testid="slider-shading-softness"]', 1.35);
+      setRange('[data-testid="slider-contrast"]', 1.2);
+    });
+    await page.waitForTimeout(250);
+    const step9AfterSliders = await getCanvasDataUrl(page);
+    assert.notEqual(step9AfterSliders, step9BeforeSliders, 'Los sliders de acabado a lápiz deben actualizar el paso 9 en vivo');
+    console.log('✓ Sliders en vivo de acabado a lápiz actualizan el paso 9 al instante');
+
+    // A5 & B2: Exportar ZIP Retrato (incluso con sliders ajustados) y comprobar equivalencia píxel a píxel de 05+06+08+09 sobre blanco vs 10_acabado_final_sobre_blanco.png
     await page.click('nav.tabs button:has-text("Exportar")');
     await page.waitForTimeout(150);
     const [dlPortrait] = await Promise.all([
@@ -297,7 +315,11 @@ async function run() {
     ]);
     const classicZip = await JSZip.loadAsync(await readFile(await dlClassic.path()));
     assert.equal(Object.keys(classicZip.files).length, 11, 'M11: ZIP clásico debe tener 11 archivos');
-    console.log('✓ M11: modo clásico con fondo blanco y ZIP intacto (11 archivos)');
+    await page.click('nav.tabs button:has-text("Ajuste")');
+    await page.waitForTimeout(120);
+    const pencilHiddenInLoomis = await page.evaluate(() => document.querySelector('[data-testid="slider-line-intensity"]') === null);
+    assert.equal(pencilHiddenInLoomis, true, 'Los sliders de acabado a lápiz no deben mostrarse en Construcción Loomis');
+    console.log('✓ M11: modo clásico con fondo blanco, sin sliders de lápiz y ZIP intacto (11 archivos)');
 
     // M2 & M8: Probar cancelar nuevo encuadre (M2) y luego subir imagen blanca pura (M8)
     const whitePngBase64 = await page.evaluate(() => {

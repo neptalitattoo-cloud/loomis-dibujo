@@ -34,6 +34,21 @@ export const DEFAULT_SILHOUETTE: SilhouetteSettings = {
   showShoulders: true,
 };
 
+export interface PencilStyle {
+  /** Intensidad de línea (0.5 .. 1.5, defecto 1.0) */
+  lineIntensity: number;
+  /** Suavidad del sombreado / esfumino (0.5 .. 1.5, defecto 1.0) */
+  shadingSoftness: number;
+  /** Contraste tonal (0.6 .. 1.4, defecto 1.0) */
+  contrast: number;
+}
+
+export const DEFAULT_PENCIL_STYLE: PencilStyle = {
+  lineIntensity: 1.0,
+  shadingSoftness: 1.0,
+  contrast: 1.0,
+};
+
 export interface FeatureGeometry {
   hasLandmarks: boolean;
   alignmentDrift: number;
@@ -123,6 +138,7 @@ export interface PortraitModel {
   features: FeatureGeometry;
   analysis: PortraitImageAnalysis;
   silhouette: SilhouetteSettings;
+  pencil: PencilStyle;
   neuralSketch?: NeuralSketchMap | null;
 }
 
@@ -966,40 +982,87 @@ export function analyzePortraitFromBase(
   const shoulderLeftContour = shoulderConfidence > 0.20 && shoulderLeftRaw.length >= 2 ? smoothPolyline(shoulderLeftRaw, 5) : [];
   const shoulderRightContour = shoulderConfidence > 0.20 && shoulderRightRaw.length >= 2 ? smoothPolyline(shoulderRightRaw, 5) : [];
 
-  // 6. Luminosidad normalizada dentro del retrato con manejo seguro de imágenes uniformes/bajo contraste (M8)
+  // 6. Normalización tonal independiente por zona: piel (esfumino suave en rostro/cuello) vs cabello y ropa (más luminosos)
   const maskLums: number[] = [];
+  const skinLums: number[] = [];
+  const hairLums: number[] = [];
+  const clothesLums: number[] = [];
+
   for (let i = 0; i < aw * ah; i++) {
-    if (mask[i]) maskLums.push(lumRaw[i]);
+    if (!mask[i]) continue;
+    const l = lumRaw[i];
+    maskLums.push(l);
+    const z = zoneMap[i];
+    if (z === ZONE_FACE || z === ZONE_NECK || z === ZONE_EAR) skinLums.push(l);
+    else if (z === ZONE_HAIR) hairLums.push(l);
+    else if (z === ZONE_CLOTHES) clothesLums.push(l);
   }
   maskLums.sort((a, b) => a - b);
-  const pLow = maskLums.length ? maskLums[Math.floor(maskLums.length * 0.03)] : 0.05;
-  const pHigh = maskLums.length ? maskLums[Math.floor(maskLums.length * 0.97)] : 0.95;
+  skinLums.sort((a, b) => a - b);
+  hairLums.sort((a, b) => a - b);
+  clothesLums.sort((a, b) => a - b);
+
+  const pct = (arr: number[], q: number, fb: number) =>
+    arr.length ? arr[clamp(Math.floor(arr.length * q), 0, arr.length - 1)] : fb;
+
+  const pLow = pct(maskLums, 0.03, 0.05);
+  const pHigh = pct(maskLums, 0.97, 0.95);
   const rawSpan = pHigh - pLow;
 
-  const lumNorm = new Float32Array(aw * ah);
-  if (rawSpan <= 0.02) {
-    // Imagen uniforme (totalmente blanca, negra o plana): conservar luminancia absoluta
-    for (let i = 0; i < aw * ah; i++) lumNorm[i] = clamp(lumRaw[i], 0, 1);
-  } else if (rawSpan < 0.14) {
-    // Bajo contraste: mezcla suave entre luminancia absoluta y normalizada
-    const blend = (rawSpan - 0.02) / 0.12;
-    const span = Math.max(0.14, rawSpan);
-    for (let i = 0; i < aw * ah; i++) {
-      const stretched = clamp((lumRaw[i] - pLow) / span, 0, 1);
-      lumNorm[i] = clamp(lumRaw[i] * (1 - blend) + stretched * blend, 0, 1);
+  // Percentiles propios de piel para rescatar medios tonos suaves (mejillas, nariz, sienes, cuello) conservando ~15-20% de brillos blancos
+  const skinLow = skinLums.length >= 20 ? pct(skinLums, 0.04, pLow) : pLow;
+  const skinHigh = skinLums.length >= 20 ? pct(skinLums, 0.84, pHigh) : pHigh;
+  const skinSpan = skinHigh - skinLow;
+
+  const hairLow = hairLums.length >= 20 ? pct(hairLums, 0.04, pLow) : pLow;
+  const hairHigh = hairLums.length >= 20 ? pct(hairLums, 0.96, pHigh) : pHigh;
+  const hairSpan = hairHigh - hairLow;
+
+  const clothesLow = clothesLums.length >= 20 ? pct(clothesLums, 0.04, pLow) : pLow;
+  const clothesHigh = clothesLums.length >= 20 ? pct(clothesLums, 0.96, pHigh) : pHigh;
+  const clothesSpan = clothesHigh - clothesLow;
+
+  const mapZoneLum = (raw: number, lo: number, span: number, outMin: number, outMax: number, gamma = 1): number => {
+    // Protección M8: imágenes uniformes (blanca pura, negra o plana) conservan luminancia absoluta
+    if (span <= 0.025) return clamp(raw, 0, 1);
+    const t = clamp((raw - lo) / Math.max(0.08, span), 0, 1);
+    const curved = gamma === 1 ? t : Math.pow(t, gamma);
+    const mapped = outMin + curved * (outMax - outMin);
+    if (span < 0.11) {
+      const blend = (span - 0.025) / 0.085;
+      return clamp(raw * (1 - blend) + mapped * blend, 0, 1);
     }
-  } else {
-    for (let i = 0; i < aw * ah; i++) {
-      lumNorm[i] = clamp((lumRaw[i] - pLow) / rawSpan, 0, 1);
+    return clamp(mapped, 0, 1);
+  };
+
+  const lumNorm = new Float32Array(aw * ah);
+  for (let i = 0; i < aw * ah; i++) {
+    const raw = lumRaw[i];
+    if (!mask[i]) {
+      lumNorm[i] = clamp(raw, 0, 1);
+      continue;
+    }
+    const z = zoneMap[i];
+    if (z === ZONE_FACE || z === ZONE_NECK || z === ZONE_EAR) {
+      // Piel: [0.20..0.97] — luces más altas quedan en papel blanco (> 0.72), planos laterales y mejillas ganan medios tonos suaves
+      lumNorm[i] = mapZoneLum(raw, skinLow, skinSpan, 0.16, 0.90, 0.88);
+    } else if (z === ZONE_HAIR) {
+      // Cabello: piso elevado [0.24..0.88] para mantener volumen luminoso y mechones legibles sin empastar
+      lumNorm[i] = mapZoneLum(raw, hairLow, hairSpan, 0.22, 0.86, 0.86);
+    } else if (z === ZONE_CLOTHES) {
+      // Ropa: rango aireado [0.36..0.92] para enmarcar el rostro sin competir con él
+      lumNorm[i] = mapZoneLum(raw, clothesLow, clothesSpan, 0.32, 0.88, 0.86);
+    } else {
+      lumNorm[i] = mapZoneLum(raw, pLow, rawSpan, 0.15, 0.96, 1);
     }
   }
 
   const lumFine = boxBlurFloat(lumNorm, aw, ah, 1);
   const lumBlur = boxBlurFloat(boxBlurFloat(lumNorm, aw, ah, 2), aw, ah, 2);
-  // Proteger brillos locales nítidos frente al suavizado
+  // Proteger brillos locales nítidos frente al suavizado (esfumino limpio sin apagar luces)
   const lumSmooth = new Float32Array(aw * ah);
   for (let i = 0; i < aw * ah; i++) {
-    lumSmooth[i] = lumFine[i] > 0.86 ? Math.max(lumBlur[i], lumFine[i]) : lumBlur[i];
+    lumSmooth[i] = lumFine[i] > 0.82 ? Math.max(lumBlur[i], lumFine[i]) : lumBlur[i];
   }
 
   // 7. Agrupar en 3 valores (0 = luz, 1 = medio tono, 2 = sombra) con umbrales unificados
@@ -1288,7 +1351,8 @@ export function buildPortraitModel(
   rawLandmarks: { x: number; y: number; z: number }[] | null,
   silhouette: SilhouetteSettings,
   cachedAnalysis?: PortraitImageAnalysis | null,
-  neuralSketch?: NeuralSketchMap | null
+  neuralSketch?: NeuralSketchMap | null,
+  pencil?: PencilStyle
 ): PortraitModel {
   const features = buildFeatureGeometry(photo.width, photo.height, pose, basePose, rawLandmarks);
   const analysis = cachedAnalysis ?? analyzePortraitImage(photo, pose, features, silhouette);
@@ -1300,6 +1364,7 @@ export function buildPortraitModel(
     features,
     analysis,
     silhouette,
+    pencil: pencil ?? DEFAULT_PENCIL_STYLE,
     neuralSketch: neuralSketch ?? null,
   };
 }

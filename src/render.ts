@@ -1,9 +1,12 @@
 import { project, type Pose, type SegmentKind } from './loomis';
 import {
   buildEffectiveMask,
+  DEFAULT_PENCIL_STYLE,
   extractMarchingContours,
   isZoneAllowed,
   LIGHT_CUT,
+  ZONE_CLOTHES,
+  ZONE_HAIR,
   type PortraitModel,
   type Pt,
 } from './portrait';
@@ -227,13 +230,17 @@ function drawMaskedOpenSketch(
     gain: number;
     maxAlpha: number;
     usePaperTooth: boolean;
+    clothesScale?: number;
+    hairScale?: number;
   }
 ) {
   const sketch = model.neuralSketch;
   if (!sketch) return;
   const { width: sw, height: sh, darkness } = sketch;
-  const { aw, ah } = model.analysis;
+  const { aw, ah, zoneMap } = model.analysis;
   const grain = getPaperGrain();
+  const clothesMul = opts.clothesScale ?? 1;
+  const hairMul = opts.hairScale ?? 1;
 
   const off = document.createElement('canvas');
   off.width = sw;
@@ -246,6 +253,7 @@ function drawMaskedOpenSketch(
 
   for (let y = 0; y < sh; y++) {
     const v = sh > 1 ? y / (sh - 1) : 0;
+    const ay = Math.min(ah - 1, Math.floor(v * ah));
     const row = y * sw;
     for (let x = 0; x < sw; x++) {
       const raw = darkness[row + x];
@@ -254,7 +262,11 @@ function drawMaskedOpenSketch(
       const m = sampleMaskBilinear(effMask, aw, ah, u, v);
       if (m <= 0.06) continue;
 
-      let s = Math.min(1, ((raw - opts.minDark) * invDenom) * opts.gain);
+      const ax = Math.min(aw - 1, Math.floor(u * aw));
+      const z = zoneMap[ay * aw + ax];
+      const zMul = z === ZONE_CLOTHES ? clothesMul : z === ZONE_HAIR ? hairMul : 1;
+
+      let s = Math.min(1, ((raw - opts.minDark) * invDenom) * opts.gain * zMul);
       if (opts.usePaperTooth) {
         s = pencilWithPaper(s, x, y, grain);
       }
@@ -468,7 +480,9 @@ export function drawPortraitStep(
       }
 
       case 'clean_line': {
-        // Paso 6: parecido y línea limpia — opensketch.onnx local enmascarado al sujeto (con respaldo vectorial)
+        // Paso 6: parecido y línea limpia — opensketch.onnx local con intensidad regulable en vivo
+        const pencil = model.pencil ?? DEFAULT_PENCIL_STYLE;
+        const lineInt = pencil.lineIntensity;
         const useNeuralLine = Boolean(model.neuralSketch && model.features.alignmentDrift < 0.16);
 
         if (useNeuralLine) {
@@ -477,19 +491,20 @@ export function drawPortraitStep(
           ctx.save();
           ctx.globalAlpha = roleAlpha;
           drawMaskedOpenSketch(ctx, model, effMask, {
-            rgb: [34, 32, 30],
-            minDark: 0.04,
-            gain: 1.08,
-            maxAlpha: 235,
+            rgb: [35, 33, 31],
+            minDark: 0.045,
+            gain: 1.02 * lineInt,
+            maxAlpha: Math.round(Math.min(248, 224 * (0.72 + 0.28 * lineInt))),
             usePaperTooth: true,
+            clothesScale: 0.84,
+            hairScale: 0.90,
           });
           ctx.restore();
 
-          // Brillos limpios sutiles en ambos ojos (sin duplicar trazos sobre opensketch)
           if (item.role !== 'dimmed' && item.role !== 'erase') {
             const drawSubtleCatchlight = (iris: { x: number; y: number; r: number }) => {
               ctx.save();
-              ctx.globalAlpha = 0.85 * roleAlpha;
+              ctx.globalAlpha = 0.88 * roleAlpha;
               ctx.fillStyle = '#ffffff';
               ctx.beginPath();
               ctx.arc(iris.x - iris.r * 0.28, iris.y - iris.r * 0.26, Math.max(1.2, iris.r * 0.20), 0, Math.PI * 2);
@@ -504,6 +519,7 @@ export function drawPortraitStep(
 
         // Respaldo vectorial clásico si opensketch no está disponible o el usuario desplazó la guía
         applyRoleStyle(ctx, item.role, base, 1.0);
+        ctx.globalAlpha = Math.min(1, ctx.globalAlpha * lineInt);
 
         ctx.lineWidth = base * 1.1;
         strokePath(ctx, f.jawContour);
@@ -593,7 +609,9 @@ export function drawPortraitStep(
       }
 
       case 'value_map': {
-        // Paso 7: mapa de 3 valores (luz = papel blanco, medio tono y sombra con grano de papel — Lu et al.)
+        // Paso 7: mapa de 3 valores (luz = papel blanco, medio tono y sombra con grano de papel y balance por zona)
+        const pencil = model.pencil ?? DEFAULT_PENCIL_STYLE;
+        const contr = pencil.contrast;
         const isStep7 = opts.step === 7;
         const washScale = isStep7 ? 1 : 0.45;
         const effMask = getEffMask();
@@ -612,20 +630,21 @@ export function drawPortraitStep(
             const i = row + x;
             if (!effMask[i]) continue;
             const band = a.valueBand[i];
-            if (band === 0) continue; // luz = conservar blanco del papel
-            const baseStrength = band === 2 ? 0.34 : 0.14;
-            const textured = pencilWithPaper(baseStrength, x, y, grain);
+            if (band === 0) continue; // luz = conservar papel blanco
+            const z = a.zoneMap[i];
+            const zScale = z === ZONE_CLOTHES ? 0.68 : z === ZONE_HAIR ? 0.82 : 1.0;
+            const baseStrength = (band === 2 ? 0.30 : 0.14) * zScale * (0.75 + 0.25 * contr);
+            const textured = pencilWithPaper(Math.min(0.85, baseStrength), x, y, grain);
             const p = i * 4;
-            d[p] = 38;
-            d[p + 1] = 36;
-            d[p + 2] = 34;
-            d[p + 3] = Math.round(textured * 225 * washScale);
+            d[p] = 40;
+            d[p + 1] = 38;
+            d[p + 2] = 36;
+            d[p + 3] = Math.round(textured * 220 * washScale);
           }
         }
         octx.putImageData(id, 0, 0);
         ctx.drawImage(off, 0, 0, model.width, model.height);
 
-        // Contornos suaves que delimitan las masas de medio tono y sombra en el paso 7
         if (isStep7) {
           const midContours = allZonesEnabled
             ? a.valueMidContours
@@ -634,9 +653,9 @@ export function drawPortraitStep(
             ? a.valueShadowContours
             : extractMarchingContours(a.valueBand, effMask, a.aw, a.ah, 2, a.scaleX, a.scaleY, 2);
 
-          ctx.strokeStyle = '#55514c';
-          ctx.lineWidth = base * 0.52;
-          ctx.globalAlpha = 0.34;
+          ctx.strokeStyle = '#5c5852';
+          ctx.lineWidth = base * 0.5;
+          ctx.globalAlpha = 0.32;
           ctx.beginPath();
           for (const [p0, p1] of midContours) {
             ctx.moveTo(p0[0], p0[1]);
@@ -644,9 +663,9 @@ export function drawPortraitStep(
           }
           ctx.stroke();
 
-          ctx.strokeStyle = '#2d2a27';
-          ctx.lineWidth = base * 0.72;
-          ctx.globalAlpha = 0.56;
+          ctx.strokeStyle = '#33302c';
+          ctx.lineWidth = base * 0.68;
+          ctx.globalAlpha = 0.50;
           ctx.beginPath();
           for (const [p0, p1] of shadowContours) {
             ctx.moveTo(p0[0], p0[1]);
@@ -658,9 +677,16 @@ export function drawPortraitStep(
       }
 
       case 'hatching': {
-        // Paso 8: modelado tonal a grafito con grano de papel prensado en frío + tramas orgánicas que siguen la forma
+        // Paso 8: esfumino suave en piel/rostro + sombreado aireado en ropa/cabello + tramas guiadas por ETF
+        const pencil = model.pencil ?? DEFAULT_PENCIL_STYLE;
+        const soft = pencil.shadingSoftness;
+        const contr = pencil.contrast;
         const effMask = getEffMask();
         const grain = getPaperGrain();
+
+        // Más suavidad = más esfumino aterciopelado y tramas más sutiles; menos suavidad = tramas más marcadas
+        const washSoftMul = 0.84 + (soft - 0.5) * 0.34;
+        const hatchVisMul = Math.max(0.20, Math.min(1.38, 1.48 - soft * 0.78));
 
         const off = document.createElement('canvas');
         off.width = a.aw;
@@ -673,39 +699,66 @@ export function drawPortraitStep(
           for (let x = 0; x < a.aw; x++) {
             const i = row + x;
             if (!effMask[i]) continue;
-            const l = a.lumSmooth[i];
-            if (l >= LIGHT_CUT) continue;
-            // Curva tonal suave inspirada en Lu et al. que respeta luces limpias
-            const t = (LIGHT_CUT - l) / LIGHT_CUT;
-            const toneStrength = Math.pow(t, 1.55) * 0.48;
-            const textured = pencilWithPaper(toneStrength, x, y, grain);
+            const rawL = a.lumSmooth[i];
+            const l = Math.max(0, Math.min(1, 0.5 + (rawL - 0.5) * contr));
+            const z = a.zoneMap[i];
+            // La piel empieza a modelar suavemente desde 0.76 (conservando ~15-20% de luces puras)
+            const cut = z === ZONE_CLOTHES || z === ZONE_HAIR ? LIGHT_CUT : 0.80;
+            if (l >= cut) continue;
+            const t = (cut - l) / cut;
+
+            let toneStrength: number;
+            if (z === ZONE_CLOTHES) {
+              // Ropa ligera y aireada: enmarca el retrato sin empastar ni competir con el rostro
+              toneStrength = Math.pow(t, 1.40) * 0.32 * washSoftMul;
+            } else if (z === ZONE_HAIR) {
+              // Cabello luminoso: volumen equilibrado que deja respirar mechones y brillos
+              toneStrength = Math.pow(t, 1.38) * 0.41 * washSoftMul;
+            } else {
+              // Rostro, cuello y orejas: esfumino suave y escultórico (mejillas, nariz, sienes, mandíbula)
+              toneStrength = Math.pow(t, 1.15) * 0.56 * washSoftMul;
+            }
+
+            const textured = pencilWithPaper(Math.min(0.85, toneStrength), x, y, grain);
             const p = i * 4;
-            d[p] = 33;
-            d[p + 1] = 31;
-            d[p + 2] = 29;
-            d[p + 3] = Math.round(textured * 235);
+            d[p] = 36;
+            d[p + 1] = 34;
+            d[p + 2] = 32;
+            d[p + 3] = Math.round(textured * 232);
           }
         }
         octx.putImageData(id, 0, 0);
         ctx.drawImage(off, 0, 0, model.width, model.height);
 
-        // Tramas curvas guiadas por ETF más delicadas para integrarse con el grano del papel
-        ctx.strokeStyle = '#292724';
+        // Tramas curvas guiadas por ETF equilibradas por zona (más suaves en rostro/ropa para acabado armonioso)
+        ctx.strokeStyle = '#2d2b28';
         for (const h of a.hatches) {
           if (h.tier > 2) continue;
           if (!isZoneAllowed(h.zone, sil)) continue;
-          ctx.globalAlpha = h.alpha * 0.68;
-          ctx.lineWidth = base * h.weight * 0.56;
+          const zoneHatchScale =
+            h.zone === 'face' ? 0.34 :
+            h.zone === 'neck' ? 0.44 :
+            h.zone === 'clothes' ? 0.38 :
+            h.zone === 'hair' ? 0.46 : 0.42;
+          ctx.globalAlpha = Math.min(0.72, h.alpha * zoneHatchScale * hatchVisMul * (0.78 + 0.22 * contr));
+          ctx.lineWidth = base * h.weight * 0.50;
           strokePath(ctx, h.pts);
         }
         break;
       }
 
       case 'finish': {
-        // Paso 9: acabado a lápiz 4B-6B con grano de papel, acentos opensketch, contraste profundo y brillos nítidos
+        // Paso 9: acabado a lápiz armonioso — rostro como punto focal, sombras suaves en ropa/cabello y acentos 6B selectivos
+        const pencil = model.pencil ?? DEFAULT_PENCIL_STYLE;
+        const lineInt = pencil.lineIntensity;
+        const soft = pencil.shadingSoftness;
+        const contr = pencil.contrast;
         const effMask = getEffMask();
         const grain = getPaperGrain();
         const useNeuralLine = Boolean(model.neuralSketch && model.features.alignmentDrift < 0.16);
+
+        const washSoftMul = 0.84 + (soft - 0.5) * 0.32;
+        const hatchVisMul = Math.max(0.20, Math.min(1.38, 1.48 - soft * 0.78));
 
         const off = document.createElement('canvas');
         off.width = a.aw;
@@ -718,60 +771,77 @@ export function drawPortraitStep(
           for (let x = 0; x < a.aw; x++) {
             const i = row + x;
             if (!effMask[i]) continue;
-            const l = a.lumSmooth[i];
-            if (l >= 0.54) continue;
-            const t = (0.54 - l) / 0.54;
-            const deepStrength = Math.pow(t, 1.45) * 0.54;
-            const textured = pencilWithPaper(deepStrength, x, y, grain);
+            const rawL = a.lumSmooth[i];
+            const l = Math.max(0, Math.min(1, 0.5 + (rawL - 0.5) * contr));
+            const z = a.zoneMap[i];
+            const cut = z === ZONE_CLOTHES || z === ZONE_HAIR ? 0.50 : 0.58;
+            if (l >= cut) continue;
+            const t = (cut - l) / cut;
+
+            let deepStrength: number;
+            if (z === ZONE_CLOTHES) {
+              // Ropa ligera en paso 9 (no se oscurece en exceso)
+              deepStrength = Math.pow(t, 1.50) * 0.26 * washSoftMul;
+            } else if (z === ZONE_HAIR) {
+              // Cabello con profundidad suave, nunca empastado
+              deepStrength = Math.pow(t, 1.42) * 0.35 * washSoftMul;
+            } else {
+              // Oclusiones suaves en rostro y cuello (cuencas, lados de nariz, bajo mentón)
+              deepStrength = Math.pow(t, 1.30) * 0.44 * washSoftMul;
+            }
+
+            const textured = pencilWithPaper(Math.min(0.85, deepStrength), x, y, grain);
             const p = i * 4;
-            d[p] = 22;
-            d[p + 1] = 20;
-            d[p + 2] = 19;
-            d[p + 3] = Math.round(textured * 240);
+            d[p] = 24;
+            d[p + 1] = 22;
+            d[p + 2] = 20;
+            d[p + 3] = Math.round(textured * 235);
           }
         }
         octx.putImageData(id, 0, 0);
         ctx.drawImage(off, 0, 0, model.width, model.height);
 
-        // Pasada de acento 6B de opensketch sobre trazos más expresivos (ojos, mechones, pliegues, fosas)
+        // Pasada de acento 6B de opensketch priorizando el rostro y suavizando ropa/cabello
         if (useNeuralLine) {
           drawMaskedOpenSketch(ctx, model, effMask, {
-            rgb: [18, 17, 15],
-            minDark: 0.34,
-            gain: 1.15,
-            maxAlpha: 210,
+            rgb: [20, 18, 16],
+            minDark: 0.36,
+            gain: 1.06 * lineInt * (0.82 + 0.18 * contr),
+            maxAlpha: Math.round(Math.min(232, 195 * (0.72 + 0.28 * lineInt))),
             usePaperTooth: false,
+            clothesScale: 0.65,
+            hairScale: 0.78,
           });
         }
 
-        // Tramas profundas (tier 3) delicadas en sombras de oclusión
-        ctx.strokeStyle = '#191715';
+        // Tramas profundas (tier 3) muy selectivas
+        ctx.strokeStyle = '#1c1a18';
         for (const h of a.hatches) {
           if (h.tier !== 3) continue;
           if (!isZoneAllowed(h.zone, sil)) continue;
-          ctx.globalAlpha = h.alpha * 0.65;
-          ctx.lineWidth = base * h.weight * 0.62;
+          const zScale = h.zone === 'clothes' ? 0.30 : h.zone === 'hair' ? 0.42 : 0.48;
+          ctx.globalAlpha = Math.min(0.68, h.alpha * zScale * hatchVisMul * (0.78 + 0.22 * contr));
+          ctx.lineWidth = base * h.weight * 0.54;
           strokePath(ctx, h.pts);
         }
 
-        // Bordes afinados de respaldo solo si no hay opensketch activo
         if (!useNeuralLine) {
           ctx.strokeStyle = '#1c1a18';
-          ctx.globalAlpha = 0.52;
-          ctx.lineWidth = base * 0.72;
+          ctx.globalAlpha = Math.min(0.85, 0.50 * lineInt);
+          ctx.lineWidth = base * 0.70;
           for (const edge of a.accentEdges) {
             if (!isZoneAllowed(edge.zone, sil)) continue;
             strokePath(ctx, edge.pts);
           }
         }
 
-        // Refuerzo selectivo en ojos: pupila profunda + brillo blanco nítido
+        // Puntos focales del rostro: pupilas aterciopeladas con brillo blanco nítido
         const finishEye = (up: Pt[], lo: Pt[], iris: { x: number; y: number; r: number }) => {
           ctx.save();
           if (!useNeuralLine) {
             ctx.strokeStyle = '#151412';
-            ctx.globalAlpha = 0.94;
-            ctx.lineWidth = base * 1.65;
+            ctx.globalAlpha = Math.min(1, 0.92 * lineInt);
+            ctx.lineWidth = base * 1.6;
             strokePath(ctx, up);
           }
 
@@ -782,20 +852,18 @@ export function drawPortraitStep(
           ctx.closePath();
           ctx.clip();
 
-          // Profundidad sutil del iris y pupila
-          ctx.fillStyle = useNeuralLine ? 'rgba(20,18,16,0.28)' : 'rgba(20,18,16,0.42)';
+          ctx.fillStyle = useNeuralLine ? 'rgba(20,18,16,0.24)' : 'rgba(20,18,16,0.40)';
           ctx.beginPath();
           ctx.arc(iris.x, iris.y, iris.r, 0, Math.PI * 2);
           ctx.fill();
 
           ctx.fillStyle = '#121110';
-          ctx.globalAlpha = useNeuralLine ? 0.72 : 0.94;
+          ctx.globalAlpha = Math.min(0.96, (useNeuralLine ? 0.68 : 0.92) * (0.82 + 0.18 * contr));
           ctx.beginPath();
           ctx.arc(iris.x, iris.y, iris.r * 0.44, 0, Math.PI * 2);
           ctx.fill();
 
-          // Brillo blanco limpio
-          ctx.globalAlpha = 0.95;
+          ctx.globalAlpha = 0.96;
           ctx.fillStyle = '#ffffff';
           ctx.beginPath();
           ctx.arc(iris.x - iris.r * 0.28, iris.y - iris.r * 0.26, Math.max(1.4, iris.r * 0.24), 0, Math.PI * 2);
@@ -805,11 +873,10 @@ export function drawPortraitStep(
         finishEye(f.rightEyeUpper, f.rightEyeLower, f.rightIris);
         finishEye(f.leftEyeUpper, f.leftEyeLower, f.leftIris);
 
-        // Si no hay opensketch activo, reforzar fosas, labios y mechones vectorialmente
         if (!useNeuralLine) {
           ctx.fillStyle = '#161513';
           ctx.strokeStyle = '#161513';
-          ctx.globalAlpha = 0.9;
+          ctx.globalAlpha = Math.min(1, 0.88 * lineInt);
           ctx.beginPath();
           ctx.ellipse(f.rightNostril[0], f.rightNostril[1], base * 1.45, base * 0.85, 0.2, 0, Math.PI * 2);
           ctx.ellipse(f.leftNostril[0], f.leftNostril[1], base * 1.45, base * 0.85, -0.2, 0, Math.PI * 2);
@@ -820,8 +887,8 @@ export function drawPortraitStep(
 
           if (sil.showHair && a.hairLocks.length) {
             ctx.strokeStyle = '#1a1816';
-            ctx.globalAlpha = 0.68;
-            ctx.lineWidth = base * 0.9;
+            ctx.globalAlpha = Math.min(0.85, 0.58 * lineInt);
+            ctx.lineWidth = base * 0.88;
             for (const lock of a.hairLocks) strokePath(ctx, lock);
           }
         }
