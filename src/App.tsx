@@ -56,6 +56,8 @@ interface NeuralCacheEntry {
   neuralSketch: NeuralSketchMap | null;
   multiclassStatus: ModelStatus;
   opensketchStatus: ModelStatus;
+  multiclassInFlight: boolean;
+  opensketchInFlight: boolean;
   multiclassError: string;
   opensketchError: string;
   multiclassMs: number;
@@ -227,7 +229,6 @@ export default function App() {
 
   // M1 & M2: caché WeakMap por identidad de canvas + identificador de generación
   const neuralCacheRef = useRef(new WeakMap<HTMLCanvasElement, NeuralCacheEntry>());
-  const neuralGenRef = useRef(0);
 
   const [neuralAssets, setNeuralAssets] = useState<NeuralCacheEntry | null>(null);
 
@@ -263,16 +264,21 @@ export default function App() {
     };
   }, []);
 
-  // Comprobar si los modelos de Retrato guiado están en caché offline (M4)
+  // M-R4: verificar los 4 recursos necesarios de Retrato guiado en la caché versionada vigente
   const checkOfflineModels = useCallback(async () => {
     if (typeof caches === 'undefined') return false;
     try {
+      const cacheName = 'loomis-retrato-models-v2';
+      if (!(await caches.has(cacheName))) return false;
+      const cache = await caches.open(cacheName);
       const base = import.meta.env.BASE_URL;
-      const [m1, m2] = await Promise.all([
-        caches.match(base + 'models/opensketch.onnx'),
-        caches.match(base + 'models/selfie_multiclass_256x256.tflite'),
+      const hits = await Promise.all([
+        cache.match(base + 'models/opensketch.onnx'),
+        cache.match(base + 'models/selfie_multiclass_256x256.tflite'),
+        cache.match(base + 'ort/ort-wasm-simd-threaded.wasm'),
+        cache.match(base + 'ort/ort-wasm-simd-threaded.mjs'),
       ]);
-      return Boolean(m1 && m2);
+      return hits.every(Boolean);
     } catch {
       return false;
     }
@@ -585,82 +591,71 @@ export default function App() {
 
   const rawLandmarks = detections[faceIdx]?.landmarks ?? null;
 
-  // A1, M1, M2, M3: ejecutar MediaPipe Multiclass + opensketch.onnx (en Web Worker) con caché WeakMap y cancelación real
+  // M-R3: liberar motores neuronales tras inactividad prolongada en «Construcción Loomis»
+  useEffect(() => {
+    if (tour !== 'loomis') return;
+    const idleTimer = setTimeout(() => {
+      disposeSketchWorker();
+      resetSegmenter();
+    }, 45_000);
+    return () => clearTimeout(idleTimer);
+  }, [tour]);
+
+  // A1, H1, M-R2: compartir promesas en curso por identidad de canvas (WeakMap) sin duplicar inferencias al alternar recorridos
   useEffect(() => {
     if (tour !== 'retrato' || !photo) return;
 
-    const existing = neuralCacheRef.current.get(photo);
-    if (
-      existing &&
-      existing.multiclassStatus !== 'running' &&
-      existing.opensketchStatus !== 'running' &&
-      existing.multiclassStatus !== 'idle' &&
-      existing.opensketchStatus !== 'idle'
-    ) {
-      setNeuralAssets(existing);
-      return;
+    let entry = neuralCacheRef.current.get(photo);
+    if (!entry) {
+      entry = {
+        photo,
+        multiclass: null,
+        neuralSketch: null,
+        multiclassStatus: 'running',
+        opensketchStatus: 'running',
+        multiclassInFlight: false,
+        opensketchInFlight: false,
+        multiclassError: '',
+        opensketchError: '',
+        multiclassMs: 0,
+        opensketchMs: 0,
+      };
+      neuralCacheRef.current.set(photo, entry);
     }
 
-    let active = true;
-    const gen = ++neuralGenRef.current;
-    const isCurrent = () => active && neuralGenRef.current === gen && photoRef.current === photo;
-
-    const entry: NeuralCacheEntry = existing
-      ? { ...existing }
-      : {
-          photo,
-          multiclass: null,
-          neuralSketch: null,
-          multiclassStatus: 'running',
-          opensketchStatus: 'running',
-          multiclassError: '',
-          opensketchError: '',
-          multiclassMs: 0,
-          opensketchMs: 0,
-        };
-    if (entry.multiclassStatus === 'idle') entry.multiclassStatus = 'running';
-    if (entry.opensketchStatus === 'idle') entry.opensketchStatus = 'running';
-
-    neuralCacheRef.current.set(photo, entry);
     setNeuralAssets({ ...entry });
 
-    if (entry.multiclassStatus === 'running') {
-      segmentPortrait(photo, { isCurrent }).then((res) => {
-        if (!isCurrent() || res.kind === 'cancelled') return;
-        const cur = neuralCacheRef.current.get(photo) ?? entry;
-        const updated: NeuralCacheEntry = {
-          ...cur,
-          multiclass: res.seg,
-          multiclassStatus: res.seg ? 'ready' : 'fallback',
-          multiclassError: res.error ?? '',
-          multiclassMs: res.seg?.inferenceMs ?? 0,
-        };
-        neuralCacheRef.current.set(photo, updated);
-        setNeuralAssets(updated);
+    const jobEntry = entry;
+    const isPhotoStillCurrent = () =>
+      photoRef.current === photo && neuralCacheRef.current.get(photo) === jobEntry;
+
+    if (jobEntry.multiclassStatus === 'running' && !jobEntry.multiclassInFlight) {
+      jobEntry.multiclassInFlight = true;
+      segmentPortrait(photo, { isCurrent: isPhotoStillCurrent }).then((res) => {
+        jobEntry.multiclassInFlight = false;
+        if (!isPhotoStillCurrent() || res.kind === 'cancelled') return;
+        jobEntry.multiclass = res.seg;
+        jobEntry.multiclassStatus = res.seg ? 'ready' : 'fallback';
+        jobEntry.multiclassError = res.error ?? '';
+        jobEntry.multiclassMs = res.seg?.inferenceMs ?? 0;
+        setNeuralAssets({ ...jobEntry });
         if (res.seg) checkOfflineModels().then((ready) => setOfflineModelsReady(ready));
       });
     }
 
-    if (entry.opensketchStatus === 'running') {
-      generateOpenSketch(photo, { isCurrent }).then((res) => {
-        if (!isCurrent() || res.kind === 'cancelled') return;
-        const cur = neuralCacheRef.current.get(photo) ?? entry;
-        const updated: NeuralCacheEntry = {
-          ...cur,
-          neuralSketch: res.map,
-          opensketchStatus: res.map ? 'ready' : 'fallback',
-          opensketchError: res.error ?? '',
-          opensketchMs: res.map?.inferenceMs ?? 0,
-        };
-        neuralCacheRef.current.set(photo, updated);
-        setNeuralAssets(updated);
+    if (jobEntry.opensketchStatus === 'running' && !jobEntry.opensketchInFlight) {
+      jobEntry.opensketchInFlight = true;
+      generateOpenSketch(photo, { isCurrent: isPhotoStillCurrent }).then((res) => {
+        jobEntry.opensketchInFlight = false;
+        if (!isPhotoStillCurrent() || res.kind === 'cancelled') return;
+        jobEntry.neuralSketch = res.map;
+        jobEntry.opensketchStatus = res.map ? 'ready' : 'fallback';
+        jobEntry.opensketchError = res.error ?? '';
+        jobEntry.opensketchMs = res.map?.inferenceMs ?? 0;
+        setNeuralAssets({ ...jobEntry });
         if (res.map) checkOfflineModels().then((ready) => setOfflineModelsReady(ready));
       });
     }
-
-    return () => {
-      active = false;
-    };
   }, [tour, photo, neuralRetryTick, checkOfflineModels]);
 
   // M3: reintentar modelos fallidos sin recargar la página (reiniciando worker/segmenter)

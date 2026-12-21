@@ -10,7 +10,7 @@ Esta aplicación redistribuye los siguientes modelos y componentes de código ab
   - `public/models/face_landmarker.task`
   - `public/models/selfie_multiclass_256x256.tflite`
 - **Copyright:** Copyright Google LLC / The MediaPipe Authors
-- **Licencia:** Apache License 2.0 (`public/licenses/Apache-2.0.txt`)
+- **Licencia:** Apache License 2.0 (`public/licenses/Apache-2.0.txt`) y avisos transitivos completos de binarios incluyendo XNNPACK (`public/licenses/MEDIAPIPE_NOTICE.txt`)
 - **Modificaciones:** Distribuidos sin modificaciones respecto a los binarios oficiales de MediaPipe.
 
 ## 2. Informative Drawings (`opensketch.onnx`)
@@ -25,7 +25,12 @@ Esta aplicación redistribuye los siguientes modelos y componentes de código ab
 - **Copyright:** Copyright (c) Microsoft Corporation
 - **Licencia:** MIT License (`public/licenses/MIT-onnxruntime.txt`)
 
-## 4. Inspiración algorítmica NPR (lápiz y tono)
+## 4. Bibliotecas JavaScript empaquetadas
+- **React & ReactDOM:** MIT License — Copyright (c) Meta Platforms, Inc. and affiliates.
+- **JSZip:** MIT License (doble licencia MIT/GPLv3, redistribuida bajo MIT) — Copyright (c) Stuart Knightley et al.
+- **Workbox:** MIT License — Copyright (c) Google LLC.
+
+## 5. Inspiración algorítmica NPR (lápiz y tono)
 - **Lu et al. (2012):** *"Combining Sketch and Tone for Pencil Drawing Production"* (NPAR 2012), referencias abiertas MIT (`lizhemingi/pencil-python`, `harry-sunhao/PencilDrawing`).
 - **ETF / FDoG (tramas coherentes):** Kang et al. (2007), referencias abiertas MIT (`SSARCandy/Coherent-Line-Drawing`, `sciartio/hdog`).
 

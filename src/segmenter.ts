@@ -17,13 +17,35 @@ export interface MulticlassSegmentation {
 
 export interface SegmentPortraitResult {
   seg: MulticlassSegmentation | null;
-  kind: 'ready' | 'cancelled' | 'download' | 'inference' | 'canvas';
+  kind: 'ready' | 'cancelled' | 'download' | 'inference' | 'canvas' | 'timeout';
   error?: string;
 }
 
+export const SEGMENT_INIT_TIMEOUT_MS = 30_000;
+
 let segmenterPromise: Promise<ImageSegmenter> | null = null;
+let segmenterAbort: AbortController | null = null;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => void, msg: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      onTimeout();
+      const err = new Error(msg);
+      (err as Error & { kind?: string }).kind = 'timeout';
+      reject(err);
+    }, ms);
+    promise.then(
+      (v) => { clearTimeout(timer); resolve(v); },
+      (e) => { clearTimeout(timer); reject(e); }
+    );
+  });
+}
 
 export function resetSegmenter(): void {
+  if (segmenterAbort) {
+    segmenterAbort.abort();
+    segmenterAbort = null;
+  }
   const prev = segmenterPromise;
   segmenterPromise = null;
   if (prev) {
@@ -31,21 +53,41 @@ export function resetSegmenter(): void {
   }
 }
 
-export function getSegmenter(): Promise<ImageSegmenter> {
+export function getSegmenter(timeoutMs = SEGMENT_INIT_TIMEOUT_MS): Promise<ImageSegmenter> {
   if (!segmenterPromise) {
-    segmenterPromise = (async () => {
+    const ac = new AbortController();
+    segmenterAbort = ac;
+
+    const loadTask = (async () => {
       const base = import.meta.env.BASE_URL;
       const modelUrl = base + 'models/selfie_multiclass_256x256.tflite';
-      // Verificar disponibilidad del modelo para distinguir error de descarga vs inferencia (M3)
-      const resp = await fetch(modelUrl);
+      let resp: Response;
+      try {
+        resp = await fetch(modelUrl, { signal: ac.signal });
+      } catch (e) {
+        const err = new Error(
+          ac.signal.aborted
+            ? 'Tiempo de espera agotado al descargar el modelo Multiclass'
+            : 'No se pudo descargar selfie_multiclass_256x256.tflite: ' + (e instanceof Error ? e.message : String(e))
+        );
+        (err as Error & { kind?: string }).kind = ac.signal.aborted ? 'timeout' : 'download';
+        throw err;
+      }
       if (!resp.ok) {
         const err = new Error('No se pudo descargar selfie_multiclass_256x256.tflite (HTTP ' + resp.status + ')');
         (err as Error & { kind?: string }).kind = 'download';
         throw err;
       }
-      const modelBuffer = new Uint8Array(await resp.arrayBuffer());
+      let modelBuffer: Uint8Array;
+      try {
+        modelBuffer = new Uint8Array(await resp.arrayBuffer());
+      } catch (e) {
+        const err = new Error('Error leyendo selfie_multiclass_256x256.tflite: ' + (e instanceof Error ? e.message : String(e)));
+        (err as Error & { kind?: string }).kind = ac.signal.aborted ? 'timeout' : 'download';
+        throw err;
+      }
       const fileset = await FilesetResolver.forVisionTasks(base + 'mediapipe/wasm');
-      return ImageSegmenter.createFromOptions(fileset, {
+      const created = await ImageSegmenter.createFromOptions(fileset, {
         baseOptions: {
           modelAssetBuffer: modelBuffer,
           delegate: 'CPU',
@@ -54,9 +96,32 @@ export function getSegmenter(): Promise<ImageSegmenter> {
         outputCategoryMask: true,
         outputConfidenceMasks: false,
       });
+      // Si se abortó/reinició mientras terminaba createFromOptions, cerrar la instancia huérfana inmediatamente
+      if (ac.signal.aborted || segmenterAbort !== ac) {
+        created.close();
+        const err = new Error('Inicialización de Multiclass cancelada');
+        (err as Error & { kind?: string }).kind = 'timeout';
+        throw err;
+      }
+      return created;
     })();
-    segmenterPromise.catch(() => {
-      segmenterPromise = null;
+
+    // H1: timeout garantizado sobre fetch + arrayBuffer + FilesetResolver + createFromOptions
+    const guarded = withTimeout(
+      loadTask,
+      timeoutMs,
+      () => {
+        ac.abort();
+        if (segmenterAbort === ac) segmenterAbort = null;
+        if (segmenterPromise === guarded) segmenterPromise = null;
+      },
+      'Tiempo de espera agotado al inicializar MediaPipe Multiclass'
+    );
+
+    segmenterPromise = guarded;
+    guarded.catch(() => {
+      if (segmenterPromise === guarded) segmenterPromise = null;
+      if (segmenterAbort === ac) segmenterAbort = null;
     });
   }
   return segmenterPromise;
@@ -64,7 +129,7 @@ export function getSegmenter(): Promise<ImageSegmenter> {
 
 export async function segmentPortrait(
   canvas: HTMLCanvasElement,
-  opts?: { isCurrent?: () => boolean }
+  opts?: { isCurrent?: () => boolean; timeoutMs?: number }
 ): Promise<SegmentPortraitResult> {
   const isCurrent = opts?.isCurrent;
   if (isCurrent && !isCurrent()) return { seg: null, kind: 'cancelled' };
@@ -72,10 +137,10 @@ export async function segmentPortrait(
   const tmp = document.createElement('canvas');
   try {
     const t0 = performance.now();
-    const seg = await getSegmenter();
+    const seg = await getSegmenter(opts?.timeoutMs ?? SEGMENT_INIT_TIMEOUT_MS);
     if (isCurrent && !isCurrent()) return { seg: null, kind: 'cancelled' };
 
-    // A1 & A2: reducir antes de segment() a máx 256 px (resolución nativa del modelo) y ceder turno al bucle UI
+    // M-R3: reducir entradas grandes a máx. 512 px antes de segment() (preserva ropa oscura/proporciones y ahorra >20x píxeles)
     const maxDim = 512;
     const k = Math.min(1, maxDim / Math.max(canvas.width, canvas.height));
     const sw = Math.max(32, Math.round(canvas.width * k));
@@ -114,10 +179,9 @@ export async function segmentPortrait(
     }
   } catch (e) {
     resetSegmenter();
-    const kind =
-      e instanceof Error && (e as Error & { kind?: string }).kind === 'download'
-        ? 'download'
-        : 'inference';
+    const rawKind = e instanceof Error ? (e as Error & { kind?: string }).kind : undefined;
+    const kind: SegmentPortraitResult['kind'] =
+      rawKind === 'timeout' ? 'timeout' : rawKind === 'download' ? 'download' : 'inference';
     return {
       seg: null,
       kind,

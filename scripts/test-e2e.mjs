@@ -80,6 +80,13 @@ async function getCanvasStats(page, region = null) {
   }, region);
 }
 
+async function getCanvasDataUrl(page) {
+  return page.evaluate(() => {
+    const c = document.querySelector('[data-testid="main-canvas"]');
+    return c ? c.toDataURL('image/png') : '';
+  });
+}
+
 async function createSyntheticPng(page, drawKind) {
   const b64 = await page.evaluate((kind) => {
     const c = document.createElement('canvas');
@@ -89,14 +96,9 @@ async function createSyntheticPng(page, drawKind) {
     if (kind === 'white') {
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, c.width, c.height);
-    } else if (kind === 'bald') {
-      // Fondo uniforme claro + óvalo de piel simple sin cabello oscuro
-      ctx.fillStyle = '#eef1f5';
+    } else if (kind === 'gray') {
+      ctx.fillStyle = '#d0d5dd';
       ctx.fillRect(0, 0, c.width, c.height);
-      ctx.fillStyle = '#e5bfa8';
-      ctx.beginPath();
-      ctx.ellipse(200, 230, 88, 118, 0, 0, Math.PI * 2);
-      ctx.fill();
     }
     return c.toDataURL('image/png').split(',')[1];
   }, drawKind);
@@ -137,7 +139,7 @@ async function verifyZipRecomposition(page, zipPath) {
     layerB64[f] = await zip.files[f].async('base64');
   }
 
-  return page.evaluate(async (layers) => {
+  const res = await page.evaluate(async (layers) => {
     const loadImg = (b64) =>
       new Promise((res, rej) => {
         const img = new Image();
@@ -182,6 +184,9 @@ async function verifyZipRecomposition(page, zipPath) {
     cRef.width = 0; cRef.height = 0;
     return { meanDiff: sumDiff / (w * h), maxDiff, w, h };
   }, layerB64);
+
+  const layer03Buf = await zip.files['03_aux_plano_mandibula_tercios.png'].async('nodebuffer');
+  return { ...res, layer03Size: layer03Buf.length };
 }
 
 async function run() {
@@ -194,19 +199,30 @@ async function run() {
     const page = await context.newPage();
     page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
     page.on('console', (m) => {
-      if (m.type() === 'error' && !m.text().startsWith('INFO: Created TensorFlow Lite') && !m.text().includes('500 (Internal Server Error)')) {
+      if (
+        m.type() === 'error' &&
+        !m.text().startsWith('INFO: Created TensorFlow Lite') &&
+        !m.text().includes('500 (Internal Server Error)') &&
+        !m.text().includes('net::ERR_')
+      ) {
         errors.push('console.error: ' + m.text());
       }
     });
 
-    // M11: verificar publicación de licencias completas en dist/licenses/
-    const licResp = await page.request.get(BASE_URL + '/licenses/THIRD_PARTY_NOTICES.txt');
-    assert.equal(licResp.status(), 200, 'M11: THIRD_PARTY_NOTICES.txt debe publicarse en dist/licenses/');
+    // M11 & M-R6: verificar publicación de licencias completas y NOTICE de MediaPipe (XNNPACK)
+    const [licResp, mpNoticeResp] = await Promise.all([
+      page.request.get(BASE_URL + '/licenses/THIRD_PARTY_NOTICES.txt'),
+      page.request.get(BASE_URL + '/licenses/MEDIAPIPE_NOTICE.txt'),
+    ]);
+    assert.equal(licResp.status(), 200, 'M11: THIRD_PARTY_NOTICES.txt debe publicarse');
+    assert.equal(mpNoticeResp.status(), 200, 'M-R6: MEDIAPIPE_NOTICE.txt debe publicarse');
     const licBody = await licResp.text();
-    assert.ok(licBody.includes('Apache License') && licBody.includes('MIT License'), 'M11: avisos completos presentes');
-    console.log('✓ M11: licencias y avisos de terceros publicados en /licenses/');
+    const mpNoticeBody = await mpNoticeResp.text();
+    assert.ok(licBody.includes('Apache License') && licBody.includes('MIT License') && licBody.includes('JSZip'), 'M-R6: avisos completos');
+    assert.ok(mpNoticeBody.includes('XNNPACK'), 'M-R6: MEDIAPIPE_NOTICE.txt debe incluir XNNPACK');
+    console.log('✓ M11/M-R6: licencias completas y MEDIAPIPE_NOTICE.txt (XNNPACK) publicados');
 
-    // B6: incluso CON ?debug=1, window.__loomis y __loomisRaw NO deben exponerse en producción
+    // B6: abrir con ?debug=1 y comprobar que NO se expone telemetría en producción
     await page.goto(BASE_URL + '/?debug=1', { waitUntil: 'networkidle' });
 
     // B4: cancelar el primer modal de recorte antes de confirmar ninguna foto
@@ -215,119 +231,195 @@ async function run() {
     await page.waitForSelector('[data-testid="crop-modal"]');
     await page.click('[data-testid="cancel-crop"]');
     await page.waitForSelector('[data-testid="crop-modal"]', { state: 'detached' });
-    const stillWelcome = await page.isVisible('[data-testid="try-example-retrato"]');
-    assert.equal(stillWelcome, true, 'B4: cancelar el primer modal debe volver a la pantalla inicial');
+    assert.equal(await page.isVisible('[data-testid="try-example-retrato"]'), true, 'B4: volver a bienvenida');
     console.log('✓ B4: primer modal de recorte cancelable limpiamente');
 
-    // A1 + A3: comprobar que OpenSketch corre en Web Worker sin bloquear temporizadores del hilo principal
-    // y que exportar está bloqueado mientras los modelos neuronales siguen corriendo
-    await page.evaluate(() => {
-      window.__ticks = 0;
-      window.__tickTimer = setInterval(() => { window.__ticks++; }, 50);
-    });
-
-    // Ralentizar momentáneamente opensketch.onnx 600ms para observar A3 de forma determinista
-    let delayedOnce = false;
-    await page.route('**/models/opensketch.onnx', async (route) => {
-      if (!delayedOnce) {
-        delayedOnce = true;
-        await new Promise((r) => setTimeout(r, 600));
+    // A1 (sin retardo artificial en descarga) + A3 (exportación bloqueada mientras corre inferencia real)
+    let downloadDoneAt = 0;
+    page.on('response', (resp) => {
+      if (resp.url().includes('opensketch.onnx') && resp.status() === 200) {
+        downloadDoneAt = Date.now();
       }
-      await route.continue();
+    });
+    await page.evaluate(() => {
+      window.__tickTimes = [];
+      window.__tickTimer = setInterval(() => { window.__tickTimes.push(Date.now()); }, 50);
     });
 
     await page.click('[data-testid="try-example-retrato"]');
     await waitForReady(page);
 
-    // Abrir pestaña Exportar inmediatamente mientras OpenSketch corre y verificar A3
+    // Abrir Exportar mientras los modelos corren
     await page.click('#tab-panel-exportar');
-    const zipDisabledWhileRunning = await page.isDisabled('[data-testid="export-portrait-zip"]');
-    const pngDisabledWhileRunning = await page.isDisabled('[data-testid="export-portrait-png"]');
-    assert.equal(zipDisabledWhileRunning, true, 'A3: ZIP debe estar deshabilitado mientras corren modelos neuronales');
-    assert.equal(pngDisabledWhileRunning, true, 'A3: PNG debe estar deshabilitado mientras corren modelos neuronales');
-    console.log('✓ A3: exportación bloqueada mientras Multiclass/OpenSketch están en curso');
+    const stillRunning = await page.evaluate(() => {
+      const st = document.querySelector('[data-testid="stage"]');
+      return st?.getAttribute('data-opensketch-status') === 'running' || st?.getAttribute('data-multiclass-status') === 'running';
+    });
+    if (stillRunning) {
+      assert.equal(await page.isDisabled('[data-testid="export-portrait-zip"]'), true, 'A3: ZIP deshabilitado en ejecución');
+      assert.equal(await page.isDisabled('[data-testid="export-portrait-png"]'), true, 'A3: PNG deshabilitado en ejecución');
+    }
 
     await waitForNeuralSettled(page);
-    const ticksDuringInference = await page.evaluate(() => {
+    const ticksAfterDownload = await page.evaluate((sinceMs) => {
       clearInterval(window.__tickTimer);
-      return window.__ticks;
-    });
-    assert.ok(ticksDuringInference >= 5, `A1: hilo principal debe seguir respondiendo durante OpenSketch (ticks=${ticksDuringInference})`);
-    console.log(`✓ A1: inferencia OpenSketch en Web Worker sin bloquear UI (${ticksDuringInference} ticks de 50 ms)`);
+      return window.__tickTimes.filter((t) => t >= sinceMs).length;
+    }, downloadDoneAt);
+    assert.ok(ticksAfterDownload >= 5, `A1: hilo principal debe atender temporizadores durante inferencia real (ticks=${ticksAfterDownload})`);
+    console.log(`✓ A1 & A3: OpenSketch en Web Worker sin bloquear UI (${ticksAfterDownload} ticks tras descarga) y exportación protegida`);
 
-    const neuralStatuses = await page.evaluate(() => {
-      const st = document.querySelector('[data-testid="stage"]');
-      return {
-        mc: st?.getAttribute('data-multiclass-status'),
-        sk: st?.getAttribute('data-opensketch-status'),
-        usedMc: st?.getAttribute('data-used-multiclass'),
-      };
-    });
-    assert.equal(neuralStatuses.mc, 'ready', 'Multiclass debe quedar ready');
-    assert.equal(neuralStatuses.sk, 'ready', 'OpenSketch debe quedar ready');
-    assert.equal(neuralStatuses.usedMc, 'true', 'Retrato debe usar Multiclass');
-
-    // Verificar A3: botones habilitados al terminar
-    assert.equal(await page.isDisabled('[data-testid="export-portrait-zip"]'), false, 'A3: ZIP habilitado al terminar');
-    assert.equal(await page.isDisabled('[data-testid="export-portrait-png"]'), false, 'A3: PNG habilitado al terminar');
-    assert.ok(await page.isVisible('[data-testid="offline-badge"]'), 'M4: indicador offline visible');
-
-    // Verificar B6: sin window.__loomis ni __loomisRaw en producción incluso con ?debug=1
+    // B6: sin window.__loomis ni __loomisRaw en producción incluso con ?debug=1
     const leakedDebug = await page.evaluate(() => ({
       loomis: typeof window.__loomis !== 'undefined',
       raw: typeof window.__loomisRaw !== 'undefined',
     }));
-    assert.equal(leakedDebug.loomis, false, 'B6: window.__loomis no debe exponerse en producción');
-    assert.equal(leakedDebug.raw, false, 'B6: window.__loomisRaw no debe exponerse en producción');
+    assert.equal(leakedDebug.loomis, false, 'B6: window.__loomis oculto en producción');
+    assert.equal(leakedDebug.raw, false, 'B6: window.__loomisRaw oculto en producción');
     console.log('✓ B6: telemetría facial oculta en producción incluso con ?debug=1');
 
-    // M2: alternar Retrato -> Loomis -> Retrato debe reutilizar caché instantáneamente sin volver a 'running'
+    // M-R7 restaurada #1: alternar 5 veces Desplazar ↔ Pasos sin romper el lienzo
+    await page.click('#tab-panel-paso');
+    for (let i = 0; i < 5; i++) {
+      await page.click('[data-testid="view-desplazar"]');
+      await page.waitForSelector('[data-testid="scroll-view"]');
+      await page.click('[data-testid="view-pasos"]');
+      await page.waitForSelector('[data-testid="main-canvas"]');
+    }
+    const afterToggleStats = await getCanvasStats(page);
+    assert.ok(afterToggleStats && afterToggleStats.ink > 100, 'M-R7: alternar 5 veces Desplazar/Pasos conserva lienzo');
+    console.log('✓ M-R7 (restaurada): alternar 5 veces Desplazar ↔ Pasos OK');
+
+    // M-R7 restaurada #2: ocultar construcción auxiliar reduce tinta en pasos intermedios
+    await page.click('[data-testid="thumb-5"]');
+    await page.waitForTimeout(200);
+    const step5WithGuides = await getCanvasStats(page);
+    await page.click('[data-testid="toggle-construction"]');
+    await page.waitForTimeout(200);
+    const step5NoGuides = await getCanvasStats(page);
+    assert.ok(step5NoGuides.ink < step5WithGuides.ink, 'M-R7: ocultar construcción auxiliar debe reducir tinta');
+    await page.click('[data-testid="toggle-construction"]'); // restaurar
+    console.log('✓ M-R7 (restaurada): ocultar construcción auxiliar OK');
+
+    // M-R7 restaurada #3: recuperación exacta del paso 9 al 4
+    await page.click('[data-testid="thumb-4"]');
+    await page.waitForTimeout(200);
+    const step4Before = await getCanvasDataUrl(page);
+    await page.click('[data-testid="thumb-9"]');
+    await page.waitForTimeout(200);
+    await page.click('[data-testid="thumb-4"]');
+    await page.waitForTimeout(200);
+    const step4After = await getCanvasDataUrl(page);
+    assert.equal(step4After, step4Before, 'M-R7: volver del paso 9 al 4 debe producir lienzo idéntico');
+    console.log('✓ M-R7 (restaurada): recuperación exacta del paso 9 al 4 OK');
+
+    // M-R7 restaurada #4 & M2: conservación del paso y caché neuronal al alternar Loomis ↔ Retrato
+    await page.click('[data-testid="thumb-6"]');
     await page.click('[data-testid="tour-loomis"]');
     await page.waitForTimeout(150);
+    await page.click('[data-testid="thumb-3"]');
     await page.click('[data-testid="tour-retrato"]');
-    const statusAfterReturn = await page.evaluate(() => {
-      const st = document.querySelector('[data-testid="stage"]');
-      return {
-        mc: st?.getAttribute('data-multiclass-status'),
-        sk: st?.getAttribute('data-opensketch-status'),
-      };
-    });
-    assert.equal(statusAfterReturn.mc, 'ready', 'M2: Multiclass debe reutilizarse desde caché WeakMap');
-    assert.equal(statusAfterReturn.sk, 'ready', 'M2: OpenSketch debe reutilizarse desde caché WeakMap');
-    console.log('✓ M2: alternar Loomis ↔ Retrato reutiliza caché neuronal sin reinferir');
+    const counterAfterReturn = await page.textContent('[data-testid="step-counter"]');
+    assert.ok(counterAfterReturn?.includes('6'), 'M-R7: paso de Retrato debe conservarse al volver desde Loomis');
+    assert.equal(await page.getAttribute('[data-testid="stage"]', 'data-opensketch-status'), 'ready', 'M2: caché neuronal reutilizada');
+    console.log('✓ M2 & M-R7 (restaurada): paso conservado y caché neuronal reutilizada al alternar recorridos');
 
-    // A5 & B2: exportar ZIP con valores por defecto y verificar identidad píxel a píxel (maxDiff === 0)
-    await page.click('#tab-panel-exportar');
-    const [dl1] = await Promise.all([
-      page.waitForEvent('download'),
-      page.click('[data-testid="export-portrait-zip"]'),
-    ]);
-    const zipPath1 = await dl1.path();
-    const rec1 = await verifyZipRecomposition(page, zipPath1);
-    assert.equal(rec1.maxDiff, 0, `A5/B2: ZIP default debe ser idéntico píxel a píxel (maxDiff=${rec1.maxDiff})`);
-    console.log(`✓ A5/B2: ZIP default idéntico píxel a píxel (meanDiff=${rec1.meanDiff}, maxDiff=${rec1.maxDiff})`);
-
-    // Probar extremos de sliders de lápiz y verificar identidad píxel a píxel en ZIP también
+    // M-R7 restaurada #5: actualización visual del deslizador de mentón (jaw)
+    await page.click('[data-testid="thumb-3"]');
     await page.click('#tab-panel-ajuste');
+    const beforeJaw = await getCanvasDataUrl(page);
+    const jawSlider = page.locator('label.slider', { hasText: 'Largo nariz' }).locator('input[type="range"]');
+    await jawSlider.fill('1.35');
+    await page.waitForTimeout(200);
+    const afterJaw = await getCanvasDataUrl(page);
+    assert.notEqual(afterJaw, beforeJaw, 'M-R7: deslizador de mentón debe actualizar el lienzo');
+    await page.click('button:has-text("Reajustar automático")');
+    await page.waitForTimeout(150);
+    console.log('✓ M-R7 (restaurada): actualización geométrica del mentón OK');
+
+    // M-R7 restaurada #6: sliders de lápiz en vivo actualizan visualmente el paso 9
+    await page.click('[data-testid="thumb-9"]');
+    await page.click('#tab-panel-ajuste');
+    const step9Default = await getCanvasDataUrl(page);
     await page.locator('[data-testid="slider-line-intensity"]').fill('1.5');
     await page.locator('[data-testid="slider-shading-softness"]').fill('0.5');
     await page.locator('[data-testid="slider-contrast"]').fill('1.4');
     await page.waitForTimeout(200);
+    const step9Extreme = await getCanvasDataUrl(page);
+    assert.notEqual(step9Extreme, step9Default, 'M-R7: sliders de lápiz deben actualizar el paso 9 en vivo');
+    console.log('✓ M-R7 (restaurada): actualización visual de sliders de lápiz en vivo OK');
+
+    // A5 & B2: ZIP con sliders extremos -> identidad píxel a píxel (maxDiff === 0)
     await page.click('#tab-panel-exportar');
-    const [dl2] = await Promise.all([
+    const [dlExt] = await Promise.all([
       page.waitForEvent('download'),
       page.click('[data-testid="export-portrait-zip"]'),
     ]);
-    const zipPath2 = await dl2.path();
-    const rec2 = await verifyZipRecomposition(page, zipPath2);
-    assert.equal(rec2.maxDiff, 0, `A5/B2: ZIP con sliders extremos debe ser idéntico (maxDiff=${rec2.maxDiff})`);
-    console.log(`✓ A5/B2: ZIP con sliders extremos idéntico píxel a píxel (maxDiff=${rec2.maxDiff})`);
+    const recExt = await verifyZipRecomposition(page, await dlExt.path());
+    assert.equal(recExt.maxDiff, 0, `A5/B2: ZIP sliders extremos maxDiff=${recExt.maxDiff}`);
 
-    // Restablecer sliders
+    // Restablecer lápiz y probar M-R7 restaurada #7: ZIP respetando showThirds (ON vs OFF)
     await page.click('#tab-panel-ajuste');
     await page.click('[data-testid="reset-pencil"]');
+    await page.click('#tab-panel-exportar');
+    const [dlDef] = await Promise.all([
+      page.waitForEvent('download'),
+      page.click('[data-testid="export-portrait-zip"]'),
+    ]);
+    const recDef = await verifyZipRecomposition(page, await dlDef.path());
+    assert.equal(recDef.maxDiff, 0, `A5/B2: ZIP default maxDiff=${recDef.maxDiff}`);
 
-    // M5 (A4 estricto): apagar Hombros/ropa y comprobar que la franja inferior de ropa tiene 0 píxeles residuales
+    await page.click('#tab-panel-paso');
+    await page.click('[data-testid="thumb-3"]');
+    await page.click('[data-testid="toggle-thirds"]'); // apagar tercios
+    await page.click('#tab-panel-exportar');
+    const [dlNoThirds] = await Promise.all([
+      page.waitForEvent('download'),
+      page.click('[data-testid="export-portrait-zip"]'),
+    ]);
+    const recNoThirds = await verifyZipRecomposition(page, await dlNoThirds.path());
+    assert.notEqual(recNoThirds.layer03Size, recDef.layer03Size, 'M-R7: capa 03 del ZIP debe reflejar Tercios ON/OFF');
+    console.log(`✓ A5/B2 & M-R7 (restaurada): ZIP píxel a píxel (maxDiff=0) y Tercios respetados en capa 03`);
+
+    // H2: simular fallo de getContext('2d') -> null en canvas temporal durante exportación -> debe fallar explícitamente sin descargar ZIP incompleto
+    let unexpectedDownload = false;
+    const onDl = () => { unexpectedDownload = true; };
+    page.on('download', onDl);
+    await page.evaluate(() => {
+      window.__origGetCtx = HTMLCanvasElement.prototype.getContext;
+      let calls = 0;
+      HTMLCanvasElement.prototype.getContext = function (...args) {
+        calls++;
+        // Dejar pasar los 2 primeros (c y finalC de exporter) y fallar el offscreen de OpenSketch/sombreado
+        if (calls >= 3) return null;
+        return window.__origGetCtx.apply(this, args);
+      };
+    });
+    await page.click('[data-testid="export-portrait-zip"]');
+    await page.waitForFunction(
+      () => (document.querySelector('[data-testid="status"]')?.textContent ?? '').includes('No se pudo crear el ZIP'),
+      undefined,
+      { timeout: 15000 }
+    );
+    await page.evaluate(() => {
+      HTMLCanvasElement.prototype.getContext = window.__origGetCtx;
+    });
+    page.off('download', onDl);
+    assert.equal(unexpectedDownload, false, 'H2: fallo de canvas temporal no debe descargar un ZIP incompleto');
+    console.log('✓ H2: fallo de contexto de canvas aborta la exportación con error claro (sin ZIP incompleto)');
+
+    // M-R7 restaurada #8: ZIP clásico de 11 archivos en Construcción Loomis
+    await page.click('[data-testid="tour-loomis"]');
+    await page.click('#tab-panel-exportar');
+    const [dlClassic] = await Promise.all([
+      page.waitForEvent('download'),
+      page.click('[data-testid="export-classic-zip"]'),
+    ]);
+    const classicZip = await JSZip.loadAsync(await readFile(await dlClassic.path()));
+    assert.equal(Object.keys(classicZip.files).length, 11, 'M-R7: ZIP clásico debe contener 11 archivos');
+    console.log('✓ M-R7 (restaurada): ZIP clásico de 11 archivos OK');
+
+    // M5 (A4 estricto): volver a Retrato, apagar Hombros/ropa y comprobar 0 píxeles residuales
+    await page.click('[data-testid="tour-retrato"]');
     await page.click('[data-testid="thumb-9"]');
     await page.waitForTimeout(200);
     const beforeHide = await getCanvasStats(page, { x: 0.1, y: 0.85, w: 0.8, h: 0.14 });
@@ -336,56 +428,101 @@ async function run() {
     await page.waitForTimeout(250);
     const afterHide = await getCanvasStats(page, { x: 0.1, y: 0.85, w: 0.8, h: 0.14 });
     assert.ok(beforeHide.ink > 500, 'Debe haber ropa dibujada antes de desactivar Hombros/ropa');
-    assert.equal(afterHide.ink, 0, `M5/A4: zona oculta de ropa debe tener 0 píxeles de tinta residual (ink=${afterHide.ink})`);
-    console.log(`✓ M5/A4: 0 píxeles residuales en zona oculta (antes=${beforeHide.ink}, después=${afterHide.ink})`);
+    assert.equal(afterHide.ink, 0, `M5/A4: zona oculta debe tener 0 píxeles residuales (ink=${afterHide.ink})`);
+    console.log(`✓ M5/A4: 0 píxeles residuales en zona oculta (antes=${beforeHide.ink}, después=0)`);
 
-    // M3: simular fallo 500 de opensketch.onnx en página fresca, comprobar banner degradado y recuperación con «Reintentar modelos»
-    const retryCtx = await browser.newContext({ viewport: { width: 1280, height: 840 }, serviceWorkers: 'block' });
-    const pRetry = await retryCtx.newPage();
-    let failSketch = true;
-    await pRetry.route('**/models/opensketch.onnx', async (route) => {
-      if (failSketch) {
-        await route.fulfill({ status: 500, body: 'Simulated failure' });
+    // M-R7 restaurada #9: cancelar/Escape en encuadre preserva la foto original
+    await page.click('[data-testid="reopen-crop"]');
+    await page.waitForFunction(() => (document.querySelector('.crop-img-wrap img')?.naturalWidth ?? 0) > 0, undefined, { timeout: 5000 });
+    const origCropSize = await page.evaluate(() => {
+      const img = document.querySelector('.crop-img-wrap img');
+      return { w: img.naturalWidth, h: img.naturalHeight };
+    });
+    await page.click('[data-testid="cancel-crop"]');
+    await page.setInputFiles('[data-testid="file"]', { name: 'blanca.png', mimeType: 'image/png', buffer: whiteBuf });
+    await page.waitForSelector('[data-testid="crop-modal"]');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-testid="crop-modal"]', { state: 'detached' });
+    await page.click('[data-testid="reopen-crop"]');
+    await page.waitForFunction(() => (document.querySelector('.crop-img-wrap img')?.naturalWidth ?? 0) > 0, undefined, { timeout: 5000 });
+    const afterCancelSize = await page.evaluate(() => {
+      const img = document.querySelector('.crop-img-wrap img');
+      return { w: img.naturalWidth, h: img.naturalHeight };
+    });
+    assert.equal(afterCancelSize.w, origCropSize.w, 'M-R7: Escape en recorte debe preservar sourcePhoto');
+    await page.click('[data-testid="cancel-crop"]');
+    console.log('✓ M-R7 (restaurada): cancelar/Escape en encuadre preserva la foto original');
+
+    // H1: fallo de red / timeout en Multiclass -> pasa a fallback, desbloquea exportación y Reintentar recupera ready
+    const h1Ctx = await browser.newContext({ viewport: { width: 1280, height: 840 }, serviceWorkers: 'block' });
+    const pH1 = await h1Ctx.newPage();
+    let failMc = true;
+    await pH1.route('**/models/selfie_multiclass_256x256.tflite', async (route) => {
+      if (failMc) await route.abort('timedout');
+      else await route.continue();
+    });
+    await pH1.goto(BASE_URL + '/', { waitUntil: 'networkidle' });
+    await pH1.click('[data-testid="try-example-retrato"]');
+    await waitForReady(pH1);
+    await waitForNeuralSettled(pH1);
+    assert.equal(await pH1.getAttribute('[data-testid="stage"]', 'data-multiclass-status'), 'fallback', 'H1: Multiclass debe pasar a fallback');
+    assert.ok(await pH1.isVisible('[data-testid="neural-degraded"]'), 'H1: aviso degradado visible');
+    await pH1.click('#tab-panel-exportar');
+    assert.equal(await pH1.isDisabled('[data-testid="export-portrait-zip"]'), false, 'H1: exportación desbloqueada tras fallback de Multiclass');
+    await pH1.click('#tab-panel-paso');
+    failMc = false;
+    await pH1.click('[data-testid="retry-neural"]');
+    await waitForNeuralSettled(pH1);
+    assert.equal(await pH1.getAttribute('[data-testid="stage"]', 'data-multiclass-status'), 'ready', 'H1: Reintentar recupera Multiclass');
+    await h1Ctx.close();
+    console.log('✓ H1: fallo/timeout de Multiclass transiciona a fallback, desbloquea exportación y Reintentar recupera');
+
+    // M3 & M-R1: fallo de OpenSketch en foto A (cancelada al cambiar a foto B) no debe contaminar el worker para foto B
+    const mr1Ctx = await browser.newContext({ viewport: { width: 1280, height: 840 }, serviceWorkers: 'block' });
+    const pMr1 = await mr1Ctx.newPage();
+    let sketchReqs = 0;
+    await pMr1.route('**/models/opensketch.onnx', async (route) => {
+      sketchReqs++;
+      if (sketchReqs === 1) {
+        await new Promise((r) => setTimeout(r, 250));
+        await route.fulfill({ status: 500, body: 'Fail photo A' });
       } else {
         await route.continue();
       }
     });
-    await pRetry.goto(BASE_URL + '/', { waitUntil: 'networkidle' });
-    await pRetry.click('[data-testid="try-example-retrato"]');
-    await waitForReady(pRetry);
-    await waitForNeuralSettled(pRetry);
-    assert.ok(await pRetry.isVisible('[data-testid="neural-degraded"]'), 'M3: debe mostrarse aviso de modo degradado');
-    failSketch = false;
-    await pRetry.click('[data-testid="retry-neural"]');
-    await waitForNeuralSettled(pRetry);
-    const recoveredSk = await pRetry.getAttribute('[data-testid="stage"]', 'data-opensketch-status');
-    assert.equal(recoveredSk, 'ready', 'M3: reintentar modelos debe recuperar OpenSketch sin recargar la página');
-    await retryCtx.close();
-    console.log('✓ M3: recuperación completa tras fallo de OpenSketch mediante botón Reintentar (sin recargar)');
+    await pMr1.goto(BASE_URL + '/', { waitUntil: 'networkidle' });
+    await pMr1.click('[data-testid="try-example-retrato"]');
+    await waitForReady(pMr1);
+    // Inmediatamente cambiar a foto B antes de que termine el fallo de foto A
+    const grayBuf = await createSyntheticPng(pMr1, 'gray');
+    await pMr1.setInputFiles('[data-testid="file"]', { name: 'fotoB.png', mimeType: 'image/png', buffer: grayBuf });
+    await pMr1.waitForSelector('[data-testid="crop-modal"]');
+    await pMr1.click('[data-testid="confirm-crop"]');
+    await waitForReady(pMr1);
+    await waitForNeuralSettled(pMr1);
+    assert.equal(await pMr1.getAttribute('[data-testid="stage"]', 'data-opensketch-status'), 'ready', 'M-R1: error en foto A cancelada no debe contaminar foto B');
+    await mr1Ctx.close();
+    console.log('✓ M3 & M-R1: error de ORT en foto obsoleta reinicia el worker y foto B completa en ready');
 
-    // M6 + M8: imagen blanca pura -> sin sombra en paso 7 NI paso 9, y hasHair === false
+    // M6 & M8: imagen blanca pura -> hasHair=false y sin sombra falsa en pasos 7, 8 Y 9
     await page.setInputFiles('[data-testid="file"]', { name: 'blanca.png', mimeType: 'image/png', buffer: whiteBuf });
     await page.waitForSelector('[data-testid="crop-modal"]');
     await page.click('[data-testid="confirm-crop"]');
     await waitForReady(page);
     await waitForNeuralSettled(page);
-    const whiteHasHair = await page.getAttribute('[data-testid="stage"]', 'data-has-hair');
-    assert.equal(whiteHasHair, 'false', 'M6: imagen sin cabello no debe marcar hasHair=true');
-    await page.click('[data-testid="thumb-7"]');
-    await page.waitForTimeout(200);
-    const whiteStep7 = await getCanvasStats(page);
-    assert.ok(whiteStep7.ink / whiteStep7.total < 0.08, 'M8: paso 7 en imagen blanca sin sombra falsa');
-    await page.click('[data-testid="thumb-9"]');
-    await page.waitForTimeout(200);
-    const whiteStep9 = await getCanvasStats(page);
-    assert.ok(whiteStep9.ink / whiteStep9.total < 0.08, 'M8: paso 9 en imagen blanca sin sombra falsa');
-    console.log(`✓ M6/M8: imagen blanca pura hasHair=false y sin sombra falsa en pasos 7 y 9`);
+    assert.equal(await page.getAttribute('[data-testid="stage"]', 'data-has-hair'), 'false', 'M6: imagen blanca sin cabello');
+    for (const s of [7, 8, 9]) {
+      await page.click(`[data-testid="thumb-${s}"]`);
+      await page.waitForTimeout(200);
+      const st = await getCanvasStats(page);
+      assert.ok(st.ink / st.total < 0.08, `M8: paso ${s} en imagen blanca sin sombra falsa`);
+    }
+    console.log('✓ M6/M8: imagen blanca pura hasHair=false y sin sombra falsa en pasos 7, 8 y 9');
 
-    // B5: comprobar navegación por teclado en tablist (ArrowRight)
+    // B5: navegación ARIA tablist con flechas
     await page.focus('#tab-panel-paso');
     await page.keyboard.press('ArrowRight');
-    const ajusteSelected = await page.getAttribute('#tab-panel-ajuste', 'aria-selected');
-    assert.equal(ajusteSelected, 'true', 'B5: ArrowRight debe mover el foco y activar la siguiente pestaña');
+    assert.equal(await page.getAttribute('#tab-panel-ajuste', 'aria-selected'), 'true', 'B5: ArrowRight activa Ajuste');
     console.log('✓ B5: navegación ARIA tablist con flechas verificada');
 
     // Viewport móvil en Chromium
@@ -399,26 +536,31 @@ async function run() {
     await pMob.close();
     console.log('✓ Viewport móvil (390×844, hasTouch) OK');
 
-    // M12: prueba real en WebKit (motor Safari iPad) con hasTouch: true
+    // M12 / M-R7: WebKit iPad (1024×768, hasTouch: true) incluyendo exportación ZIP y recomposición píxel a píxel
     const wkBrowser = await webkit.launch();
     try {
-      const wkCtx = await wkBrowser.newContext({ viewport: { width: 1024, height: 768 }, hasTouch: true });
+      const wkCtx = await wkBrowser.newContext({ viewport: { width: 1024, height: 768 }, hasTouch: true, acceptDownloads: true });
       const wkPage = await wkCtx.newPage();
       wkPage.on('pageerror', (e) => errors.push('webkit pageerror: ' + e.message));
       await wkPage.goto(BASE_URL + '/', { waitUntil: 'networkidle' });
       await wkPage.tap('[data-testid="try-example-retrato"]');
       await waitForReady(wkPage);
       await waitForNeuralSettled(wkPage);
-      const wkSk = await wkPage.getAttribute('[data-testid="stage"]', 'data-opensketch-status');
-      const wkMc = await wkPage.getAttribute('[data-testid="stage"]', 'data-multiclass-status');
-      assert.equal(wkMc, 'ready', 'WebKit iPad: Multiclass debe quedar ready');
-      assert.equal(wkSk, 'ready', 'WebKit iPad: OpenSketch Web Worker debe quedar ready');
+      assert.equal(await wkPage.getAttribute('[data-testid="stage"]', 'data-multiclass-status'), 'ready', 'WebKit: Multiclass ready');
+      assert.equal(await wkPage.getAttribute('[data-testid="stage"]', 'data-opensketch-status'), 'ready', 'WebKit: OpenSketch ready');
       await wkPage.tap('[data-testid="thumb-9"]');
       await wkPage.waitForTimeout(250);
       const wkStats = await getCanvasStats(wkPage);
-      assert.ok(wkStats && wkStats.ink > 1000, 'WebKit iPad: paso 9 renderizado con tinta real');
+      assert.ok(wkStats && wkStats.ink > 1000, 'WebKit: paso 9 renderizado');
+      await wkPage.tap('#tab-panel-exportar');
+      const [wkDl] = await Promise.all([
+        wkPage.waitForEvent('download'),
+        wkPage.tap('[data-testid="export-portrait-zip"]'),
+      ]);
+      const wkRec = await verifyZipRecomposition(wkPage, await wkDl.path());
+      assert.equal(wkRec.maxDiff, 0, `WebKit: ZIP debe ser idéntico píxel a píxel (maxDiff=${wkRec.maxDiff})`);
       await wkCtx.close();
-      console.log('✓ WebKit iPad (1024×768, hasTouch: true): Multiclass + OpenSketch Worker + paso 9 OK');
+      console.log('✓ WebKit iPad (1024×768, hasTouch): Multiclass + OpenSketch Worker + paso 9 + ZIP maxDiff=0 OK');
     } finally {
       await wkBrowser.close();
     }

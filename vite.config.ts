@@ -40,6 +40,7 @@ export default defineConfig({
           '**/ort/**',
           '**/models/opensketch.onnx',
           '**/models/selfie_multiclass_256x256.tflite',
+          '**/licenses/**',
         ],
         maximumFileSizeToCacheInBytes: 20 * 1024 * 1024,
         navigateFallback: `${base}index.html`,

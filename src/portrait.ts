@@ -476,7 +476,7 @@ function rasterizePolygonMask(pts: Pt[], aw: number, ah: number, scaleX: number,
   c.height = ah;
   try {
     const ctx = c.getContext('2d', { willReadFrequently: true });
-    if (!ctx) return new Uint8Array(aw * ah);
+    if (!ctx) throw new Error('No se pudo reservar el lienzo 2D para la máscara facial');
     ctx.fillStyle = '#ffffff';
     if (pts.length >= 3) {
       ctx.beginPath();
@@ -621,6 +621,9 @@ export function analyzePortraitFromBase(
   let mask: Uint8Array = new Uint8Array(aw * ah);
   const zoneMap = new Uint8Array(aw * ah);
   let usedMulticlass = false;
+  let rawSegCats: Uint8Array | null = null;
+  let rawHairPixels = 0;
+  let rawFacePixels = 0;
 
   // 1A. Segmentación semántica real con MediaPipe Selfie Multiclass (6 clases)
   if (multiclass && multiclass.width > 0 && multiclass.height > 0) {
@@ -651,6 +654,7 @@ export function analyzePortraitFromBase(
     // Validar que el segmentador realmente detectó una persona sobre la cabeza seleccionada
     if (headChecks > 0 && headHits / headChecks > 0.12) {
       usedMulticlass = true;
+      rawSegCats = segCats;
       for (let y = 0; y < ah; y++) {
         for (let x = 0; x < aw; x++) {
           const i = y * aw + x;
@@ -662,6 +666,10 @@ export function analyzePortraitFromBase(
           const inSubjectEnv =
             Math.hypot(lx, ly) < 2.25 ||
             (ly >= -0.4 && Math.abs(lx) < 2.85);
+          if (inSubjectEnv) {
+            if (segCats[i] === SEG_HAIR) rawHairPixels++;
+            if (segCats[i] === SEG_FACE_SKIN || faceMask[i]) rawFacePixels++;
+          }
           if (faceMask[i] || leftEarMask[i] || rightEarMask[i] || (inSubjectEnv && segCats[i] !== SEG_BG)) {
             mask[i] = 1;
           }
@@ -868,6 +876,8 @@ export function analyzePortraitFromBase(
   }
   const skullContour = smoothPolyline(skullRaw, 2);
 
+  // M-R5: evaluar evidencia de cabello estrictamente sobre las categorías originales de MediaPipe
+  // (antes de dilataciones de borde o asignaciones heurísticas de SEG_OTHERS).
   let hairHits = 0, hairChecks = 0;
   for (let a = -155; a <= -25; a += 5) {
     const rad = (a * Math.PI) / 180 + rollRad;
@@ -875,22 +885,14 @@ export function analyzePortraitFromBase(
     const sy = Math.round(cy + Math.sin(rad) * sc * 1.08);
     if (sx >= 0 && sx < aw && sy >= 0 && sy < ah) {
       hairChecks++;
-      if (usedMulticlass ? zoneMap[sy * aw + sx] === ZONE_HAIR : mask[sy * aw + sx]) hairHits++;
+      if (usedMulticlass && rawSegCats ? rawSegCats[sy * aw + sx] === SEG_HAIR : mask[sy * aw + sx]) hairHits++;
     }
   }
   const hairConfidence = hairChecks > 0 ? hairHits / hairChecks : 0;
-  let hairPixels = 0;
-  let facePixels = 0;
   const totalPx = aw * ah;
-  if (usedMulticlass) {
-    for (let i = 0; i < totalPx; i++) {
-      if (zoneMap[i] === ZONE_HAIR) hairPixels++;
-      else if (zoneMap[i] === ZONE_FACE) facePixels++;
-    }
-  }
-  const hairFaceRatio = facePixels > 0 ? hairPixels / facePixels : 0;
+  const hairFaceRatio = rawFacePixels > 0 ? rawHairPixels / rawFacePixels : 0;
   const hasHair = usedMulticlass
-    ? hairPixels >= Math.max(24, Math.round(totalPx * 0.0025)) && (hairConfidence > 0.12 || hairFaceRatio > 0.08)
+    ? rawHairPixels >= Math.max(24, Math.round(totalPx * 0.0025)) && (hairConfidence > 0.12 || hairFaceRatio > 0.08)
     : hairConfidence > 0.22;
 
   // Contorno exterior de cabello orientado por roll (solo si hay cabello real)

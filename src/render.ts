@@ -97,6 +97,8 @@ export interface PortraitRenderOpts {
   layerFilter?: PortraitLayerId[];
   baseWidth?: number;
   lineScale?: number;
+  /** H2: en exportación, lanzar error si falla cualquier lienzo temporal para impedir ZIP/PNG incompletos */
+  strictContext?: boolean;
 }
 
 type LayerRole = 'new' | 'prior' | 'dimmed' | 'erase';
@@ -239,6 +241,7 @@ function drawMaskedOpenSketch(
     clothesScale?: number;
     hairScale?: number;
     strictBinaryMask?: boolean;
+    strictContext?: boolean;
   }
 ) {
   const sketch = model.neuralSketch;
@@ -254,7 +257,12 @@ function drawMaskedOpenSketch(
   off.height = sh;
   try {
     const octx = off.getContext('2d');
-    if (!octx) return;
+    if (!octx) {
+      if (opts.strictContext) {
+        throw new Error('No se pudo reservar memoria de lienzo para la línea neuronal. Reduce el encuadre o cierra otras pestañas.');
+      }
+      return;
+    }
     const id = octx.createImageData(sw, sh);
     const d = id.data;
     const [cr, cg, cb] = opts.rgb;
@@ -384,6 +392,9 @@ export function drawPortraitStep(
     if (!mctx) {
       mc.width = 0;
       mc.height = 0;
+      if (opts.strictContext) {
+        throw new Error('No se pudo reservar memoria para la máscara de zonas ocultas.');
+      }
       return null;
     }
     const id = mctx.createImageData(a.aw, a.ah);
@@ -416,6 +427,9 @@ export function drawPortraitStep(
     }
     const maskCanvas = getDisabledMaskCanvas();
     if (!maskCanvas) {
+      if (opts.strictContext) {
+        throw new Error('No se pudo aplicar el recorte estricto de zonas ocultas por falta de memoria.');
+      }
       drawFn(targetCtx);
       return;
     }
@@ -430,6 +444,9 @@ export function drawPortraitStep(
     }
     const lctx = layerScratch.getContext('2d');
     if (!lctx) {
+      if (opts.strictContext) {
+        throw new Error('No se pudo reservar el lienzo intermedio para recortar zonas ocultas.');
+      }
       drawFn(targetCtx);
       return;
     }
@@ -596,6 +613,7 @@ export function drawPortraitStep(
             clothesScale: 0.84,
             hairScale: 0.90,
             strictBinaryMask: !allZonesEnabled,
+            strictContext: opts.strictContext,
           });
           ctx.restore();
 
@@ -720,7 +738,11 @@ export function drawPortraitStep(
         off.height = a.ah;
         try {
           const octx = off.getContext('2d');
-          if (octx) {
+          if (!octx) {
+            if (opts.strictContext) {
+              throw new Error('No se pudo reservar memoria de lienzo para el sombreado.');
+            }
+          } else {
             const id = octx.createImageData(a.aw, a.ah);
             const d = id.data;
             for (let y = 0; y < a.ah; y++) {
@@ -797,7 +819,11 @@ export function drawPortraitStep(
         off.height = a.ah;
         try {
           const octx = off.getContext('2d');
-          if (octx) {
+          if (!octx) {
+            if (opts.strictContext) {
+              throw new Error('No se pudo reservar memoria de lienzo para el sombreado.');
+            }
+          } else {
             const id = octx.createImageData(a.aw, a.ah);
             const d = id.data;
             for (let y = 0; y < a.ah; y++) {
@@ -876,7 +902,11 @@ export function drawPortraitStep(
         off.height = a.ah;
         try {
           const octx = off.getContext('2d');
-          if (octx) {
+          if (!octx) {
+            if (opts.strictContext) {
+              throw new Error('No se pudo reservar memoria de lienzo para el sombreado.');
+            }
+          } else {
             const id = octx.createImageData(a.aw, a.ah);
             const d = id.data;
             for (let y = 0; y < a.ah; y++) {
@@ -930,6 +960,7 @@ export function drawPortraitStep(
             clothesScale: 0.65,
             hairScale: 0.78,
             strictBinaryMask: !allZonesEnabled,
+            strictContext: opts.strictContext,
           });
         }
 

@@ -111,6 +111,12 @@ function ensureWorker(): Worker {
     const job = activeJob;
     activeJob = null;
 
+    // M-R1: reiniciar SIEMPRE el worker ante cualquier error (incluso de una foto obsoleta/cancelada)
+    // para que un backend ORT abortado nunca contamine la siguiente fotografía.
+    if (msg.type === 'error') {
+      resetWorkerOnly();
+    }
+
     if (job.isCurrent && !job.isCurrent()) {
       job.resolve({ map: null, kind: 'cancelled' });
     } else if (msg.type === 'result') {
@@ -125,9 +131,6 @@ function ensureWorker(): Worker {
         kind: 'ready',
       });
     } else {
-      // M3: ante un fallo de inicialización/descarga o inferencia, reiniciar el worker
-      // para evitar el estado abortado persistente de ORT 1.31.1 en el siguiente reintento.
-      resetWorkerOnly();
       job.resolve({ map: null, kind: msg.kind, error: msg.message });
     }
     pumpQueue();
@@ -232,7 +235,6 @@ export async function generateOpenSketch(
     tctx.imageSmoothingQuality = 'high';
     tctx.drawImage(photo, 0, 0, sw, sh);
     const imgData = tctx.getImageData(0, 0, sw, sh);
-    // Copiar a un ArrayBuffer transferible propio
     rgbaBuffer = imgData.data.slice().buffer;
   } catch (e) {
     return {
@@ -250,7 +252,6 @@ export async function generateOpenSketch(
   }
 
   return new Promise<OpenSketchResult>((resolve) => {
-    // M1: mantener únicamente el trabajo pendiente más reciente; cancelar cualquier trabajo en cola obsoleto
     if (queuedJob) {
       const obsolete = queuedJob;
       queuedJob = null;

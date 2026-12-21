@@ -114,9 +114,9 @@ export async function portraitStepBlob(
       ctx.globalAlpha = opts.compareAlpha ?? 0.45;
       ctx.drawImage(photo, 0, 0);
       ctx.restore();
-      drawPortraitStep(ctx, model, { ...opts, transparentBg: true });
+      drawPortraitStep(ctx, model, { ...opts, transparentBg: true, strictContext: true });
     } else {
-      drawPortraitStep(ctx, model, { ...opts, transparentBg: false });
+      drawPortraitStep(ctx, model, { ...opts, transparentBg: false, strictContext: true });
     }
     return await canvasToBlob(c);
   } finally {
@@ -219,11 +219,22 @@ export async function portraitProcreateZip(
         layerFilter: layers,
         showThirds: opts.showThirds,
         transparentBg: def.transparent,
+        strictContext: true,
       });
+      const blob = await canvasToBlob(c);
+      zip.file(def.file, blob);
       if (def.inFinalComposite) {
-        finalCtx.drawImage(c, 0, 0);
+        if (typeof createImageBitmap === 'function') {
+          const bmp = await createImageBitmap(blob);
+          try {
+            finalCtx.drawImage(bmp, 0, 0);
+          } finally {
+            bmp.close();
+          }
+        } else {
+          finalCtx.drawImage(c, 0, 0);
+        }
       }
-      zip.file(def.file, await canvasToBlob(c));
       await new Promise((r) => setTimeout(r, 0));
     }
 

@@ -40,13 +40,27 @@ async function ensureSession(baseUrl: string): Promise<ort.InferenceSession> {
       ort.env.logLevel = 'error';
 
       const modelUrl = normalizedBase + 'models/opensketch.onnx';
-      const resp = await fetch(modelUrl);
+      let resp: Response;
+      try {
+        resp = await fetch(modelUrl);
+      } catch (e) {
+        const err = new Error('Error de red al descargar opensketch.onnx: ' + (e instanceof Error ? e.message : String(e)));
+        (err as Error & { kind?: string }).kind = 'download';
+        throw err;
+      }
       if (!resp.ok) {
         const err = new Error('No se pudo descargar opensketch.onnx (HTTP ' + resp.status + ')');
         (err as Error & { kind?: string }).kind = 'download';
         throw err;
       }
-      const modelBytes = new Uint8Array(await resp.arrayBuffer());
+      let modelBytes: Uint8Array;
+      try {
+        modelBytes = new Uint8Array(await resp.arrayBuffer());
+      } catch (e) {
+        const err = new Error('Error leyendo opensketch.onnx: ' + (e instanceof Error ? e.message : String(e)));
+        (err as Error & { kind?: string }).kind = 'download';
+        throw err;
+      }
       const created = await ort.InferenceSession.create(modelBytes, {
         executionProviders: ['wasm'],
         graphOptimizationLevel: 'all',
