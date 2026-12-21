@@ -1,0 +1,51 @@
+THIRD-PARTY NOTICES AND LICENSES — Loomis paso a paso
+=====================================================
+
+This application runs 100% locally in the user's browser and redistributes the
+following open-source models, runtime binaries, and JavaScript libraries:
+
+1. MediaPipe Tasks Vision, Face Landmarker & Selfie Multiclass Segmenter
+   - Project: https://github.com/google-ai-edge/mediapipe
+   - Files:
+     * public/mediapipe/wasm/vision_wasm_internal.js
+     * public/mediapipe/wasm/vision_wasm_internal.wasm
+     * public/models/face_landmarker.task
+     * public/models/selfie_multiclass_256x256.tflite
+   - Copyright: Copyright Google LLC / The MediaPipe Authors
+   - License: Apache License, Version 2.0 (see ./Apache-2.0.txt)
+   - Transitive binary & third-party notices (including XNNPACK BSD-3-Clause,
+     TensorFlow Lite, FlatBuffers, Eigen, etc.): see ./MEDIAPIPE_NOTICE.txt
+   - Modifications: Distributed unmodified as provided by Google MediaPipe.
+
+2. Informative Drawings (OpenSketch ONNX FP16)
+   - Original project: https://github.com/carolineec/informative-drawings
+     Caroline Chan, Frédo Durand, Phillip Isola,
+     "Learning to generate line drawings that convey geometry and semantics" (CVPR 2022)
+   - ONNX conversion: https://huggingface.co/ipsilondev/informative-drawings-onnx
+   - File: public/models/opensketch.onnx
+   - Copyright: Copyright (c) 2022 Caroline Chan
+   - License: MIT License (see ./MIT-informative-drawings.txt)
+
+3. ONNX Runtime Web (onnxruntime-web)
+   - Project: https://github.com/microsoft/onnxruntime
+   - Files:
+     * public/ort/ort-wasm-simd-threaded.mjs
+     * public/ort/ort-wasm-simd-threaded.wasm
+   - Copyright: Copyright (c) Microsoft Corporation
+   - License: MIT License (see ./MIT-onnxruntime.txt)
+   - Upstream ThirdPartyNotices: https://github.com/microsoft/onnxruntime/blob/main/ThirdPartyNotices.txt
+
+4. Bundled JavaScript libraries
+   - React & ReactDOM (https://react.dev) — MIT License, Copyright (c) Meta Platforms, Inc. and affiliates.
+   - JSZip (https://stuk.github.io/jszip/) — MIT / GPLv3 dual-licensed (used under MIT License), Copyright (c) Stuart Knightley, David Duponchel, Franz Buchinger, António Afonso.
+   - Workbox (https://developer.chrome.com/docs/workbox) — MIT License, Copyright (c) Google LLC.
+
+5. Sample reference photograph
+   - File: public/ejemplo.jpg
+   - Source: Sally Ride (1984), NASA / Wikimedia Commons — Public Domain.
+
+Full license and notice files distributed alongside this notice:
+  - ./Apache-2.0.txt
+  - ./MEDIAPIPE_NOTICE.txt
+  - ./MIT-informative-drawings.txt
+  - ./MIT-onnxruntime.txt
