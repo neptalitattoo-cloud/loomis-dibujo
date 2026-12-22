@@ -6,6 +6,13 @@ const base = '/loomis-dibujo/';
 
 export default defineConfig({
   base,
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: { groups: [{ name: 'mediapipe', test: /node_modules\/@mediapipe\// }] },
+      },
+    },
+  },
   worker: {
     format: 'es',
   },

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  diffusionCacheKey, loadCredential, loadDiffusionConfig, requestDiffusion, saveDiffusionConfig,
+  diffusionCacheKey, diffusionFields, loadCredential, loadDiffusionConfig, requestDiffusion, saveDiffusionConfig,
   type DiffusionConfig, type DiffusionProvider,
 } from './diffusion';
 import { decodePlate, type DiffusionPlate } from './diffusionRender';
@@ -28,14 +28,14 @@ export function useDiffusion(photo: HTMLCanvasElement | null) {
   function update(patch: Partial<DiffusionConfig>) {
     if (current.current) return;
     let next = { ...config, ...patch };
+    const { base } = diffusionFields(config.provider);
     if (next.provider !== config.provider) {
       credentials.current.set(config.provider, {
         key: config.apiKey || config.customToken || '', remember: config.rememberKey,
       });
       next = withCredential(next, credentials.current.get(next.provider));
       credentials.current.delete(next.provider);
-    } else if (next.openaiBaseUrl !== config.openaiBaseUrl || next.falBaseUrl !== config.falBaseUrl ||
-      next.customEndpointUrl !== config.customEndpointUrl) {
+    } else if (next[base] !== config[base]) {
       next = withCredential(next, { key: '', remember: false });
     }
     setStorageFailed(!saveDiffusionConfig(next));
