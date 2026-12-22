@@ -1,3 +1,4 @@
+import { drawDiffusionStep, type DiffusionPlate } from './diffusionRender';
 import JSZip from 'jszip';
 import type { Pose } from './loomis';
 import type { PortraitModel } from './portrait';
@@ -101,7 +102,7 @@ export async function layersZip(photo: HTMLCanvasElement, pose: Pose, st: Export
 export async function portraitStepBlob(
   photo: HTMLCanvasElement,
   model: PortraitModel,
-  opts: PortraitRenderOpts & { comparePhoto?: boolean; compareAlpha?: number }
+  opts: PortraitRenderOpts & { comparePhoto?: boolean; compareAlpha?: number; diffusion?: DiffusionPlate | null }
 ) {
   const c = makeCanvas(photo.width, photo.height);
   try {
@@ -109,7 +110,9 @@ export async function portraitStepBlob(
     ctx.fillStyle = '#faf9f5';
     ctx.fillRect(0, 0, c.width, c.height);
 
-    if (opts.comparePhoto) {
+    if (opts.diffusion !== undefined) {
+      drawDiffusionStep(ctx, model, opts.diffusion, { ...opts, strictContext: true });
+    } else if (opts.comparePhoto) {
       ctx.save();
       ctx.globalAlpha = opts.compareAlpha ?? 0.45;
       ctx.drawImage(photo, 0, 0);
@@ -187,10 +190,21 @@ CÓMO USARLO EN PROCREATE (iPad)
    10_acabado_final_sobre_blanco.png.
 `;
 
+const DIFFUSION_README = `Difusión IA — capas para Procreate
+
+Importa 00_foto_referencia.jpg para crear el lienzo en su tamaño original.
+Inserta los nueve PNG en orden ascendente, sin moverlos ni escalarlos.
+01 a 04 son las guías Loomis. Apágalas junto con la foto al terminar la construcción.
+05 aporta el contorno, 06 la línea limpia, 08 el volumen y 09 el grafito restante.
+07 es un estudio de tres valores. Puedes bajarlo al 45 % para comparar el modelado.
+Para el acabado, apaga 07 y deja solo 05, 06, 08 y 09 sobre blanco, al 100 % en modo Normal.
+10_acabado_final_sobre_blanco.png es la referencia de esa composición.
+`;
+
 export async function portraitProcreateZip(
   photo: HTMLCanvasElement,
   model: PortraitModel,
-  opts: { showThirds: boolean },
+  opts: { showThirds: boolean; diffusion?: DiffusionPlate },
   onProgress?: (i: number, total: number) => void
 ) {
   const zip = new JSZip();
@@ -214,13 +228,15 @@ export async function portraitProcreateZip(
       const def = PROCREATE_LAYERS[i];
       ctx.clearRect(0, 0, c.width, c.height);
       const layers = opts.showThirds ? def.layers : def.layers.filter((id) => id !== 'thirds');
-      drawPortraitStep(ctx, model, {
-        step: def.stepForContext,
+      const renderOpts = {
+        step: opts.diffusion ? i + 1 : def.stepForContext,
         layerFilter: layers,
         showThirds: opts.showThirds,
         transparentBg: def.transparent,
         strictContext: true,
-      });
+      };
+      if (opts.diffusion) drawDiffusionStep(ctx, model, opts.diffusion, renderOpts, finalCtx);
+      else drawPortraitStep(ctx, model, renderOpts);
       const blob = await canvasToBlob(c);
       zip.file(def.file, blob);
       if (def.inFinalComposite) {
@@ -244,6 +260,6 @@ export async function portraitProcreateZip(
     releaseCanvas(c);
     releaseCanvas(finalC);
   }
-  zip.file('GUIA_PROCREATE.txt', PORTRAIT_README);
+  zip.file('GUIA_PROCREATE.txt', opts.diffusion ? DIFFUSION_README : PORTRAIT_README);
   return zip.generateAsync({ type: 'blob', compression: 'STORE' });
 }

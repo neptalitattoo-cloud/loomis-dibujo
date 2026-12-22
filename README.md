@@ -1,6 +1,8 @@
 # Loomis paso a paso
 
-App web para dibujar rostros a partir de una fotografía con el método de Andrew Loomis: detecta la cara en tu dispositivo (la foto no se sube a ningún servidor), encaja la construcción (esfera, planos laterales, tercios, mandíbula, orejas y rasgos) y te guía en 9 pasos —tanto en **Construcción Loomis** como en **Retrato guiado** a lápiz—. Al final puedes exportar un ZIP de capas PNG transparentes para abrirlas en Procreate.
+La app detecta la cara en tu dispositivo y te guía en nueve pasos. **Construcción Loomis** y **Retrato guiado** procesan la foto localmente y funcionan sin conexión una vez descargados sus modelos. Puedes exportar capas PNG para Procreate.
+
+**Difusión IA** reutiliza la construcción y la silueta de Multiclass. Solo al pulsar «Generar con difusión IA» envía la foto recortada a OpenAI, fal.ai o un [servidor propio](docs/SERVIDOR_LOCAL_DIFUSION.md). El proveedor puede cobrar por la generación. Los pasos 6–9, el lápiz y el ZIP se calculan localmente a partir de la lámina recibida. Las claves quedan en memoria salvo que actives el guardado local sin cifrar.
 
 **Usar la app:** [https://neptalitattoo-cloud.github.io/loomis-dibujo/](https://neptalitattoo-cloud.github.io/loomis-dibujo/)
 
@@ -19,6 +21,7 @@ npm run dev
 npm run check:ort
 npm run lint
 npm run build
+node scripts/test-diffusion.mjs  # Node 22.18 o posterior, sin conexión
 npm run test:e2e
 ```
 

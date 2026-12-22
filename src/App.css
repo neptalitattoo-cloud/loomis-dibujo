@@ -238,3 +238,46 @@ details code { background: #14171d; padding: 1px 5px; border-radius: 5px; font-s
 .error-card h1 { margin: 0; font-size: 20px; }
 .error-card p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.5; }
 .error-detail { font-family: ui-monospace, monospace; font-size: 12.5px !important; background: #14171d; padding: 8px 10px; border-radius: 8px; color: #ffbe7a !important; }
+
+/* El selector mantiene tres áreas táctiles completas incluso con títulos largos. */
+.tour-switch button:focus-visible { outline: 2px solid #fff; outline-offset: -3px; }
+.tour-switch button.on, .diffusion-card .primary { background: #1966c7; }
+@media (min-width: 861px) and (max-width: 1100px) {
+  .tour-switch button { padding-inline: 9px; }
+  .topbar { gap: 6px; padding-inline: 10px; }
+  .progress { min-width: 76px; }
+}
+@media (min-width: 861px) and (max-width: 965px) {
+  .progress { display: none; }
+}
+@media (max-width: 860px) {
+  .tour-switch { border-radius: 17px; }
+  .tour-switch button {
+    white-space: normal; min-width: 44px; padding: 5px 3px; line-height: 1.2;
+    border-radius: 14px; flex: 1 1 0; text-wrap: balance;
+  }
+  .tour-switch button:first-child { flex-grow: 1.25; }
+}
+@media (max-width: 430px) {
+  .topbar:has(.tour-switch) .brand { font-size: 13px; gap: 4px; white-space: normal; flex: 1; }
+  .top-actions { gap: 5px; }
+  .top-actions .btn { padding-inline: 9px; font-size: 13px; }
+}
+.diffusion-status { width: max-content; }
+.diffusion-card .nav-buttons { margin-bottom: 14px; }
+.diffusion fieldset {
+  margin: 0; padding: 0; border: 0; min-width: 0;
+  display: flex; flex-direction: column; gap: 10px; align-items: flex-start;
+}
+.diffusion label { display: grid; width: 100%; gap: 5px; font-size: 13px; color: #ccd4e0; }
+.diffusion label.check { display: flex; min-height: 44px; margin: 0; }
+.diffusion fieldset:disabled { opacity: .65; }
+.diffusion input:not([type="checkbox"], [type="range"]), .diffusion select {
+  font: inherit; font-size: 16px; width: 100%; min-width: 0; min-height: 44px;
+  padding: 8px 10px; border: 1px solid #ffffff36; border-radius: 9px;
+  background: #16191f; color: var(--text); color-scheme: dark;
+}
+.diffusion label:not(.check) { grid-template-columns: minmax(0, 1fr); }
+.diffusion .slider input { height: 44px; margin: 0; }
+.diffusion .slider-head { color: #ccd4e0; margin: 0; }
+.diffusion .tip { font-size: 13px; }

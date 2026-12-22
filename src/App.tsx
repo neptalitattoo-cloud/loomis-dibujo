@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import './App.css';
+import { DiffusionPanel } from './DiffusionPanel';
+import { useDiffusion } from './useDiffusion';
+import { drawDiffusionStep } from './diffusionRender';
 import { defaultPose, type Pose } from './loomis';
 import { drawGuides, drawPortraitStep } from './render';
 import { detectFaces, getLandmarker, type Detection } from './detector';
@@ -41,7 +44,17 @@ const ACCENT = '#ff7a00';
 // B6: restringir datos de diagnóstico exclusivamente a desarrollo o build explícito de diagnóstico
 const ENABLE_DEBUG = import.meta.env.DEV || import.meta.env.VITE_ENABLE_DEBUG === '1';
 
-type Tour = 'loomis' | 'retrato';
+type Tour = 'loomis' | 'retrato' | 'difusion';
+const TOURS: Record<Tour, string> = {
+  loomis: 'Construcción Loomis', retrato: 'Retrato guiado', difusion: 'Difusión IA',
+};
+const DIFFUSION_STEPS = [
+  ...PORTRAIT_STEPS.slice(0, 5),
+  { title: 'Línea limpia IA', action: 'Sigue los bordes de grafito que definen ojos, labios y cabello. Deja abiertas las zonas de luz.' },
+  { title: 'Luz y sombra — 3 valores IA', action: 'Agrupa las sombras en tres valores. Reserva el blanco del papel para las luces.' },
+  { title: 'Modelado y volumen IA', action: 'Suaviza las transiciones de las mejillas y la frente. Conserva los bordes que dan volumen a la nariz.' },
+  { title: 'Acabado final difusión IA', action: 'Compara los acentos oscuros y los reflejos con tu dibujo. En Ajuste puedes afinar el lápiz en vivo.' },
+];
 type GestureMode = 'guia' | 'vista';
 type PortraitViewMode = 'pasos' | 'desplazar';
 type CropAspect = 'original' | '3:4' | '4:5' | '1:1';
@@ -158,10 +171,22 @@ function handleTabListKeyDown(e: React.KeyboardEvent<HTMLElement>) {
   tabs[nextIdx].click();
 }
 
+function useDrawingSettings() {
+  const [silhouette, setSilhouette] = useState<SilhouetteSettings>(DEFAULT_SILHOUETTE);
+  const [pencil, setPencil] = useState<PencilStyle>(DEFAULT_PENCIL_STYLE);
+  const reset = useCallback(() => {
+    setSilhouette(DEFAULT_SILHOUETTE);
+    setPencil(DEFAULT_PENCIL_STYLE);
+  }, []);
+  return { silhouette, setSilhouette, pencil, setPencil, reset };
+}
+
 export default function App() {
   const [tour, setTour] = useState<Tour>('loomis');
   const [loomisStep, setLoomisStep] = useState(1);
   const [portraitStep, setPortraitStep] = useState(1);
+  const [diffusionStep, setDiffusionStep] = useState(1);
+  const isDiffusion = tour === 'difusion';
   const [gestureMode, setGestureMode] = useState<GestureMode>('guia');
 
   // Foto original + encuadre confirmados
@@ -176,6 +201,8 @@ export default function App() {
   const [draftCropConfig, setDraftCropConfig] = useState<CropConfig>(DEFAULT_CROP);
 
   const [photo, setPhoto] = useState<HTMLCanvasElement | null>(null);
+  const diffusion = useDiffusion(photo);
+  const { cancel: cancelDiffusion, plate } = diffusion;
   const [photoUrl, setPhotoUrl] = useState<string>('');
   const [detections, setDetections] = useState<Detection[]>([]);
   const [faceIdx, setFaceIdx] = useState(0);
@@ -198,8 +225,13 @@ export default function App() {
   const [showThirds, setShowThirds] = useState(true);
   const [comparePhoto, setComparePhoto] = useState(false);
   const [compareAlpha, setCompareAlpha] = useState(0.45);
-  const [silhouette, setSilhouette] = useState<SilhouetteSettings>(DEFAULT_SILHOUETTE);
-  const [pencil, setPencil] = useState<PencilStyle>(DEFAULT_PENCIL_STYLE);
+
+  // Los ajustes de una lámina IA no deben alterar el retrato local al volver.
+  const portraitSettings = useDrawingSettings();
+  const diffusionSettings = useDrawingSettings();
+  const { reset: resetPortrait } = portraitSettings;
+  const { reset: resetDiffusion } = diffusionSettings;
+  const { silhouette, setSilhouette, pencil, setPencil } = isDiffusion ? diffusionSettings : portraitSettings;
 
   const [view, setView] = useState<View>({ x: 0, y: 0, z: 1 });
   const [status, setStatus] = useState('');
@@ -244,10 +276,11 @@ export default function App() {
     if (commit) setCommittedPose(next);
   }, []);
 
-  const step = tour === 'loomis' ? loomisStep : portraitStep;
+  const step = tour === 'loomis' ? loomisStep : isDiffusion ? diffusionStep : portraitStep;
   const setStep = useCallback(
     (next: number | ((prev: number) => number)) => {
       if (tour === 'loomis') setLoomisStep(next);
+      else if (tour === 'difusion') setDiffusionStep(next);
       else setPortraitStep(next);
     },
     [tour]
@@ -339,9 +372,8 @@ export default function App() {
 
   const switchTour = (next: Tour) => {
     setTour(next);
-    if (next === 'retrato') {
-      setGestureMode('vista');
-    }
+    if (next === 'difusion' && tour !== next) setPanelOpen('paso');
+    if (next !== 'loomis') setGestureMode('vista');
     requestAnimationFrame(() => fitView());
   };
 
@@ -355,6 +387,7 @@ export default function App() {
       }
     ): Promise<boolean> => {
       setBusy(true);
+      cancelDiffusion(true);
       setStatus('Buscando la cara…');
 
       let nextPhotoUrl = '';
@@ -389,8 +422,9 @@ export default function App() {
         const cached = neuralCacheRef.current.get(cropped) ?? null;
         setNeuralAssets(cached);
 
-        setSilhouette(DEFAULT_SILHOUETTE);
-        setPencil(DEFAULT_PENCIL_STYLE);
+        resetPortrait();
+        resetDiffusion();
+        setDiffusionStep(1);
         setComparePhoto(false);
         setShowConstruction(null);
         setOnlyNew(false);
@@ -432,12 +466,13 @@ export default function App() {
         setBusy(false);
       }
     },
-    [fitView, updatePose]
+    [fitView, updatePose, cancelDiffusion, resetPortrait, resetDiffusion]
   );
 
   // Cargar una foto nueva
   const loadImage = useCallback(async (src: string, revoke = false, targetTour?: Tour, autoConfirm = false) => {
     setBusy(true);
+    cancelDiffusion(true);
     setStatus('Cargando foto…');
     try {
       const img = new Image();
@@ -495,7 +530,7 @@ export default function App() {
     } finally {
       if (revoke) URL.revokeObjectURL(src);
     }
-  }, [applyCroppedCanvas]);
+  }, [applyCroppedCanvas, cancelDiffusion]);
 
   const openCropModal = () => {
     if (!sourcePhoto) return;
@@ -603,7 +638,7 @@ export default function App() {
 
   // A1, H1, M-R2: compartir promesas en curso por identidad de canvas (WeakMap) sin duplicar inferencias al alternar recorridos
   useEffect(() => {
-    if (tour !== 'retrato' || !photo) return;
+    if (tour === 'loomis' || !photo) return;
 
     let entry = neuralCacheRef.current.get(photo);
     if (!entry) {
@@ -612,7 +647,7 @@ export default function App() {
         multiclass: null,
         neuralSketch: null,
         multiclassStatus: 'running',
-        opensketchStatus: 'running',
+        opensketchStatus: 'idle',
         multiclassInFlight: false,
         opensketchInFlight: false,
         multiclassError: '',
@@ -623,6 +658,7 @@ export default function App() {
       neuralCacheRef.current.set(photo, entry);
     }
 
+    if (tour === 'retrato' && entry.opensketchStatus === 'idle') entry.opensketchStatus = 'running';
     setNeuralAssets({ ...entry });
 
     const jobEntry = entry;
@@ -643,7 +679,7 @@ export default function App() {
       });
     }
 
-    if (jobEntry.opensketchStatus === 'running' && !jobEntry.opensketchInFlight) {
+    if (tour === 'retrato' && jobEntry.opensketchStatus === 'running' && !jobEntry.opensketchInFlight) {
       jobEntry.opensketchInFlight = true;
       generateOpenSketch(photo, { isCurrent: isPhotoStillCurrent }).then((res) => {
         jobEntry.opensketchInFlight = false;
@@ -671,14 +707,14 @@ export default function App() {
 
   const activeNeural = neuralAssets?.photo === photo ? neuralAssets : null;
   const activeMulticlass = activeNeural?.multiclass ?? null;
-  const activeNeuralSketch = activeNeural?.neuralSketch ?? null;
-  const multiclassStatus: ModelStatus = activeNeural?.multiclassStatus ?? (tour === 'retrato' && photo ? 'running' : 'idle');
+  const activeNeuralSketch = tour === 'retrato' ? activeNeural?.neuralSketch ?? null : null;
+  const multiclassStatus: ModelStatus = activeNeural?.multiclassStatus ?? (tour !== 'loomis' && photo ? 'running' : 'idle');
   const opensketchStatus: ModelStatus = activeNeural?.opensketchStatus ?? (tour === 'retrato' && photo ? 'running' : 'idle');
-  const neuralRunning = tour === 'retrato' && Boolean(photo) && (multiclassStatus === 'running' || opensketchStatus === 'running');
+  const neuralRunning = tour === 'retrato' && Boolean(photo) && (multiclassStatus === 'running' || opensketchStatus === 'running' || opensketchStatus === 'idle');
   const neuralDegraded = tour === 'retrato' && Boolean(photo) && (multiclassStatus === 'fallback' || opensketchStatus === 'fallback');
 
   const baseImageData: BaseImageData | null = useMemo(() => {
-    if (tour !== 'retrato' || !photo) return null;
+    if (tour === 'loomis' || !photo) return null;
     try {
       return extractBaseImageData(photo);
     } catch (e) {
@@ -690,7 +726,7 @@ export default function App() {
   const analysisPose = committedPose ?? pose;
 
   const portraitAnalysis = useMemo(() => {
-    if (tour !== 'retrato' || !photo || !baseImageData || !analysisPose) return null;
+    if (tour === 'loomis' || !photo || !baseImageData || !analysisPose) return null;
     try {
       const feats = buildFeatureGeometry(photo.width, photo.height, analysisPose, basePose, rawLandmarks);
       return analyzePortraitFromBase(
@@ -711,7 +747,7 @@ export default function App() {
   }, [tour, photo, baseImageData, analysisPose, basePose, rawLandmarks, silhouette.threshold, silhouette.expand, activeMulticlass]);
 
   const portraitModel: PortraitModel | null = useMemo(() => {
-    if (tour !== 'retrato' || !photo || !pose || !portraitAnalysis) return null;
+    if (tour === 'loomis' || !photo || !pose || !portraitAnalysis) return null;
     try {
       return buildPortraitModel(photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis, activeNeuralSketch, pencil);
     } catch (e) {
@@ -720,6 +756,9 @@ export default function App() {
     }
   }, [tour, photo, pose, basePose, rawLandmarks, silhouette, portraitAnalysis, activeNeuralSketch, pencil]);
 
+  const maskReady = multiclassStatus === 'ready' && Boolean(portraitModel?.analysis.usedMulticlass);
+  const diffusionBlocked = isDiffusion && (diffusion.running || !maskReady);
+  const activePlate = isDiffusion && maskReady ? plate : null;
   const drawOpts = useMemo(() => ({ color, accent: ACCENT, showHidden, showLabels }), [color, showHidden, showLabels]);
 
   const effectiveShowConstruction = useMemo(() => {
@@ -756,6 +795,16 @@ export default function App() {
       }
     }
   }, [tour, photo, pose, loomisStep, drawOpts, view.z, rawLandmarks]);
+
+  useEffect(() => {
+    const canvas = guideRef.current;
+    if (!isDiffusion || !canvas || !portraitModel) return;
+    canvas.width = portraitModel.width;
+    canvas.height = portraitModel.height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    drawDiffusionStep(ctx, portraitModel, activePlate, { step: diffusionStep, showThirds: true });
+  }, [isDiffusion, portraitModel, activePlate, diffusionStep]);
 
   // Efecto exclusivo para «Retrato guiado»
   useEffect(() => {
@@ -851,18 +900,24 @@ export default function App() {
         } else if (portraitModel) {
           ctx.save();
           ctx.scale(k, k);
-          drawPortraitStep(ctx, portraitModel, {
-            step: s,
-            showThirds,
-            showConstruction: !PORTRAIT_STEPS[s - 1].hideGuidesByDefault,
-            baseWidth: Math.max(1.2 / k, pose.scale * 0.014),
-          });
+          if (tour === 'difusion') {
+            drawDiffusionStep(ctx, portraitModel, activePlate, {
+              step: s, showThirds: true, baseWidth: Math.max(1.2 / k, pose.scale * 0.014),
+            });
+          } else {
+            drawPortraitStep(ctx, portraitModel, {
+              step: s,
+              showThirds,
+              showConstruction: !PORTRAIT_STEPS[s - 1].hideGuidesByDefault,
+              baseWidth: Math.max(1.2 / k, pose.scale * 0.014),
+            });
+          }
           ctx.restore();
         }
       });
     }, 100);
     return () => clearTimeout(t);
-  }, [photo, pose, tour, portraitModel, showThirds]);
+  }, [photo, pose, tour, portraitModel, showThirds, activePlate]);
 
   // Vista continua («Desplazar»)
   useEffect(() => {
@@ -1107,7 +1162,7 @@ export default function App() {
 
   // A2 & A3: congelar snapshot exacto y exigir que los modelos neuronales hayan terminado antes de exportar
   const buildFrozenExportModel = (): { photo: HTMLCanvasElement; model: PortraitModel } | null => {
-    if (!photo || !pose || neuralRunning) return null;
+    if (!photo || !pose || neuralRunning || diffusionBlocked) return null;
     const snapPhoto = photo;
     const snapPose = { ...pose };
     const snapBasePose = basePose ? { ...basePose } : null;
@@ -1144,8 +1199,9 @@ export default function App() {
       setStatus('Espera un momento a que terminen los modelos neuronales antes de exportar.');
       return;
     }
-    const snapStep = portraitStep;
-    const snapOpts = {
+    const snapStep = step;
+    if (diffusionBlocked || (isDiffusion && snapStep > 5 && !activePlate)) return;
+    const snapOpts = isDiffusion ? { step: snapStep, showThirds: true, diffusion: activePlate } : {
       step: snapStep,
       onlyNew,
       showConstruction: effectiveShowConstruction,
@@ -1159,7 +1215,8 @@ export default function App() {
       const frozen = buildFrozenExportModel();
       if (!frozen) throw new Error('El modelo del retrato todavía no está listo.');
       const b = await portraitStepBlob(frozen.photo, frozen.model, snapOpts);
-      download(b, 'retrato_' + PORTRAIT_STEPS[snapStep - 1].file + '.png');
+      const filename = isDiffusion ? 'difusion_ia_paso_0' + snapStep : 'retrato_' + PORTRAIT_STEPS[snapStep - 1].file;
+      download(b, filename + '.png');
       setStatus('PNG del paso ' + snapStep + ' listo.');
     } catch (e) {
       setStatus('No se pudo crear el PNG: ' + (e instanceof Error ? e.message : String(e)));
@@ -1172,7 +1229,8 @@ export default function App() {
       setStatus('Espera un momento a que terminen los modelos neuronales antes de exportar el ZIP.');
       return;
     }
-    const snapShowThirds = showThirds;
+    if (diffusionBlocked || (isDiffusion && !activePlate)) return;
+    const snapShowThirds = isDiffusion || showThirds;
     setBusy(true);
     try {
       const frozen = buildFrozenExportModel();
@@ -1180,11 +1238,11 @@ export default function App() {
       const b = await portraitProcreateZip(
         frozen.photo,
         frozen.model,
-        { showThirds: snapShowThirds },
+        { showThirds: snapShowThirds, diffusion: activePlate ?? undefined },
         (i, total) => setStatus('Preparando capa ' + i + ' de ' + total + '…')
       );
-      download(b, 'retrato_guiado_procreate.zip');
-      setStatus('ZIP de Retrato guiado listo: referencia, capas auxiliares, capas de dibujo y guía.');
+      download(b, isDiffusion ? 'difusion_ia_procreate.zip' : 'retrato_guiado_procreate.zip');
+      setStatus(isDiffusion ? 'ZIP de Difusión IA listo para Procreate.' : 'ZIP de Retrato guiado listo: referencia, capas auxiliares, capas de dibujo y guía.');
     } catch (e) {
       setStatus('No se pudo crear el ZIP para Procreate: ' + (e instanceof Error ? e.message : String(e)));
     } finally { setBusy(false); }
@@ -1205,7 +1263,8 @@ export default function App() {
     if (detections.length < 2) return;
     const i = (faceIdx + 1) % detections.length;
     const next = { ...detections[i].pose };
-    setSilhouette(DEFAULT_SILHOUETTE);
+    portraitSettings.setSilhouette(DEFAULT_SILHOUETTE);
+    diffusionSettings.setSilhouette(DEFAULT_SILHOUETTE);
     setFaceIdx(i);
     updatePose(next, true);
     setBasePose(next);
@@ -1219,12 +1278,13 @@ export default function App() {
   };
 
   const classicSp = STEPS[loomisStep - 1];
+  const diffusionSp = DIFFUSION_STEPS[diffusionStep - 1];
   const portraitSp = PORTRAIT_STEPS[portraitStep - 1];
   const portraitGuidance = pose
-    ? getPortraitGuidance(portraitStep, pose, {
+    ? getPortraitGuidance(isDiffusion ? diffusionStep : portraitStep, pose, {
         hasDetection: detections.length > 0,
         hasHair: portraitModel?.analysis.hasHair ?? true,
-        showThirds,
+        showThirds: isDiffusion || showThirds,
       })
     : null;
 
@@ -1238,28 +1298,21 @@ export default function App() {
 
         {photo && (
           <div className="tour-switch" role="tablist" aria-label="Recorrido" onKeyDown={handleTabListKeyDown}>
-            <button
-              id="tab-tour-loomis"
-              role="tab"
-              aria-selected={tour === 'loomis'}
-              tabIndex={tour === 'loomis' ? 0 : -1}
-              className={tour === 'loomis' ? 'on' : ''}
-              onClick={() => switchTour('loomis')}
-              data-testid="tour-loomis"
-            >
-              Construcción Loomis
-            </button>
-            <button
-              id="tab-tour-retrato"
-              role="tab"
-              aria-selected={tour === 'retrato'}
-              tabIndex={tour === 'retrato' ? 0 : -1}
-              className={tour === 'retrato' ? 'on' : ''}
-              onClick={() => switchTour('retrato')}
-              data-testid="tour-retrato"
-            >
-              Retrato guiado
-            </button>
+            {(Object.keys(TOURS) as Tour[]).map(id => (
+              <button
+                key={id}
+                id={'tab-tour-' + id}
+                role="tab"
+                aria-selected={tour === id}
+                aria-controls="tour-content"
+                tabIndex={tour === id ? 0 : -1}
+                className={tour === id ? 'on' : ''}
+                onClick={() => switchTour(id)}
+                data-testid={'tour-' + id}
+              >
+                {TOURS[id]}
+              </button>
+            ))}
           </div>
         )}
 
@@ -1289,9 +1342,10 @@ export default function App() {
         <input ref={fileRef} type="file" accept="image/*" hidden onChange={onFile} data-testid="file" />
       </header>
 
-      <main className={'main ' + (photo ? '' : 'empty')}>
+      <main id="tour-content" role={photo ? 'tabpanel' : undefined} aria-labelledby={photo ? 'tab-tour-' + tour : undefined}
+        className={'main ' + (photo ? '' : 'empty')}>
         <div
-          className={'stage mode-' + gestureMode + (tour === 'retrato' ? ' paper-stage' : '')}
+          className={'stage mode-' + gestureMode + (tour !== 'loomis' ? ' paper-stage' : '')}
           ref={stageRef}
           onPointerDown={tour === 'retrato' && portraitView === 'desplazar' ? undefined : onPointerDown}
           onPointerMove={tour === 'retrato' && portraitView === 'desplazar' ? undefined : onPointerMove}
@@ -1310,7 +1364,7 @@ export default function App() {
                 <svg viewBox="0 0 120 140" width="132"><circle cx="60" cy="55" r="45" fill="none" stroke="currentColor" strokeWidth="3" /><ellipse cx="92" cy="55" rx="9" ry="31" fill="none" stroke="currentColor" strokeWidth="2.5" /><path d="M15 55 Q60 70 105 55" fill="none" stroke="currentColor" strokeWidth="2.5" /><path d="M60 10 Q52 60 60 132" fill="none" stroke="currentColor" strokeWidth="2.5" /><path d="M33 95 L46 124 L60 132 L74 124 L87 95" fill="none" stroke="currentColor" strokeWidth="2.5" /></svg>
               </div>
               <h1>Dibuja rostros con el método Loomis</h1>
-              <p>Elige una foto: detecto la cara en tu dispositivo sin subirla a ningún sitio. Practica la estructura en «Construcción Loomis» o sigue un dibujo a lápiz completo en «Retrato guiado».</p>
+              <p>Elige una foto para practicar con «Construcción Loomis» o «Retrato guiado» en tu dispositivo. En «Difusión IA», solo se envía el recorte al proveedor cuando pulsas «Generar con difusión IA».</p>
               <div className="welcome-actions">
                 <button className="btn primary big" onClick={() => fileRef.current?.click()} disabled={busy}>Crear desde una foto</button>
                 <button className="btn ghost" onClick={() => loadImage(import.meta.env.BASE_URL + 'ejemplo.jpg', false, 'retrato', true)} disabled={busy} data-testid="try-example-retrato">
@@ -1328,13 +1382,13 @@ export default function App() {
 
           {photo && !(tour === 'retrato' && portraitView === 'desplazar') && (
             <div
-              className={'content' + (tour === 'retrato' ? ' paper-sheet' : '')}
+              className={'content' + (tour !== 'loomis' ? ' paper-sheet' : '')}
               style={{ width: photo.width, height: photo.height, transform: 'translate(' + view.x + 'px, ' + view.y + 'px) scale(' + view.z + ')' }}
             >
               {tour === 'loomis' ? (
                 <img src={photoUrl} alt="" draggable={false} style={{ opacity: photoAlpha }} />
               ) : (
-                comparePhoto && <img src={photoUrl} alt="" draggable={false} style={{ opacity: compareAlpha }} />
+                tour === 'retrato' && comparePhoto && <img src={photoUrl} alt="" draggable={false} style={{ opacity: compareAlpha }} />
               )}
               <canvas
                 ref={guideRef}
@@ -1433,7 +1487,11 @@ export default function App() {
             </div>
           )}
 
-          {status && <div className="status" role="status" aria-live="polite" data-testid="status">{status}</div>}
+          {isDiffusion && !busy && (diffusion.running || (step >= 6 && !activePlate)) ? (
+            <div className="status diffusion-status" role="status" data-testid="diffusion-preview">
+              {diffusion.running ? 'Generando la lámina…' : 'Vista previa del paso 5. Pulsa «Generar con difusión IA» en Pasos.'}
+            </div>
+          ) : status && <div className="status" role="status" aria-live="polite" data-testid="status">{status}</div>}
         </div>
 
         {photo && pose && (
@@ -1483,6 +1541,26 @@ export default function App() {
                   <button className="btn" onClick={() => setLoomisStep((s) => Math.max(1, s - 1))} disabled={loomisStep === 1}>‹ Anterior</button>
                   <button className="btn primary" onClick={() => setLoomisStep((s) => Math.min(9, s + 1))} disabled={loomisStep === 9}>Siguiente ›</button>
                 </div>
+              </section>
+            )}
+
+            {panelOpen === 'paso' && isDiffusion && portraitGuidance && (
+              <section id="tabpanel-paso" role="tabpanel" aria-labelledby="tab-panel-paso" className="step-card diffusion-card">
+                <h2><span className="badge">{step}</span> {diffusionSp.title}</h2>
+                <p>{'action' in diffusionSp ? diffusionSp.action : portraitGuidance.action}</p>
+                <div className="nav-buttons">
+                  <button className="btn" onClick={() => jumpToStep(step - 1)} disabled={step === 1} data-testid="btn-prev">‹ Anterior</button>
+                  <button className="btn primary" onClick={() => jumpToStep(step + 1)} disabled={step === 9} data-testid="btn-next">Siguiente ›</button>
+                </div>
+                {!maskReady && (
+                  <div className="degraded-banner" role="status">
+                    {multiclassStatus === 'running' ? 'Preparando la silueta con Multiclass…' :
+                      multiclassStatus === 'fallback' ? 'No se pudo cargar Multiclass.' :
+                        'Multiclass no ha encontrado el sujeto. Revisa la guía o cambia el encuadre.'}
+                    {multiclassStatus === 'fallback' && <button className="btn" onClick={retryNeuralModels}>Reintentar segmentación</button>}
+                  </div>
+                )}
+                <DiffusionPanel diffusion={diffusion} disabled={busy || !maskReady} />
               </section>
             )}
 
@@ -1749,6 +1827,22 @@ export default function App() {
               </section>
             )}
 
+            {panelOpen === 'exportar' && isDiffusion && (
+              <section id="tabpanel-exportar" role="tabpanel" aria-labelledby="tab-panel-exportar" className="controls">
+                {!activePlate && <p className="tip" role="status" data-testid="export-wait-notice">
+                  {diffusion.running ? 'Espera a que termine la generación.' : !maskReady ?
+                    'Para exportar necesitas la segmentación Multiclass. Revisa el estado en Pasos.' :
+                    'Para exportar el ZIP y los pasos 6–9, pulsa «Generar con difusión IA» en Pasos.'}
+                </p>}
+                <button className="btn primary big" onClick={doPortraitZip} disabled={busy || diffusionBlocked || !activePlate}
+                  data-testid="export-diffusion-zip">ZIP Difusión IA para Procreate</button>
+                <p className="hint">Incluye la referencia, las nueve capas, el acabado sobre blanco y la guía de Procreate.
+                  Para ver el acabado, deja solo las capas 05, 06, 08 y 09 sobre blanco.</p>
+                <button className="btn big" onClick={doPortraitPng} disabled={busy || diffusionBlocked || (step > 5 && !activePlate)}
+                  data-testid="export-diffusion-png">Guardar PNG paso {step}</button>
+              </section>
+            )}
+
             {panelOpen === 'exportar' && tour === 'retrato' && (
               <section id="tabpanel-exportar" role="tabpanel" aria-labelledby="tab-panel-exportar" className="controls">
                 {neuralRunning && (
@@ -1806,7 +1900,7 @@ export default function App() {
             )}
 
             <div className="thumbs" role="tablist" aria-label="Pasos" onKeyDown={handleTabListKeyDown}>
-              {(tour === 'loomis' ? STEPS : PORTRAIT_STEPS).map((s, i) => (
+              {(tour === 'loomis' ? STEPS : isDiffusion ? DIFFUSION_STEPS : PORTRAIT_STEPS).map((s, i) => (
                 <button
                   key={i}
                   role="tab"
