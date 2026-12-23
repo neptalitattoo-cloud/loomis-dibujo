@@ -202,6 +202,7 @@ export default function App() {
 
   const [photo, setPhoto] = useState<HTMLCanvasElement | null>(null);
   const diffusion = useDiffusion(photo);
+  const generationStatus = diffusion.config.provider === 'gemini' ? 'Generando la lámina con Google Gemini…' : 'Generando la lámina…';
   const { cancel: cancelDiffusion, plate } = diffusion;
   const [photoUrl, setPhotoUrl] = useState<string>('');
   const [detections, setDetections] = useState<Detection[]>([]);
@@ -1489,7 +1490,7 @@ export default function App() {
 
           {isDiffusion && !busy && (diffusion.running || (step >= 6 && !activePlate)) ? (
             <div className="status diffusion-status" role="status" data-testid="diffusion-preview">
-              {diffusion.running ? 'Generando la lámina…' : 'Vista previa del paso 5. Pulsa «Generar con difusión IA» en Pasos.'}
+              {diffusion.running ? generationStatus : 'Vista previa del paso 5. Pulsa «Generar con difusión IA» en Pasos.'}
             </div>
           ) : status && <div className="status" role="status" aria-live="polite" data-testid="status">{status}</div>}
         </div>

@@ -281,3 +281,4 @@ details code { background: #14171d; padding: 1px 5px; border-radius: 5px; font-s
 .diffusion .slider input { height: 44px; margin: 0; }
 .diffusion .slider-head { color: #ccd4e0; margin: 0; }
 .diffusion .tip { font-size: 13px; }
+.diffusion .hint a { color: #95c7ff; }

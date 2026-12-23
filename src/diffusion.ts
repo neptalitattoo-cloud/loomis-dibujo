@@ -1,4 +1,4 @@
-export type DiffusionProvider = 'openai' | 'fal' | 'custom';
+export type DiffusionProvider = 'openai' | 'fal' | 'gemini' | 'custom';
 export type DiffusionStylePreset = 'graphite_classic' | 'graphite_soft' | 'charcoal_editorial';
 
 export interface DiffusionConfig {
@@ -9,6 +9,8 @@ export interface DiffusionConfig {
   openaiBaseUrl: string;
   falModel: string;
   falBaseUrl: string;
+  geminiModel: string;
+  geminiBaseUrl: string;
   customEndpointUrl: string;
   customToken?: string;
   stylePreset: DiffusionStylePreset;
@@ -19,6 +21,7 @@ export const DEFAULT_DIFFUSION_CONFIG: Readonly<DiffusionConfig> = {
   provider: 'openai', apiKey: '', rememberKey: false,
   openaiModel: 'gpt-image-1', openaiBaseUrl: 'https://api.openai.com/v1',
   falModel: 'fal-ai/flux-pro/kontext', falBaseUrl: 'https://fal.run',
+  geminiModel: 'gemini-2.5-flash-image', geminiBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
   customEndpointUrl: '', customToken: '', stylePreset: 'graphite_classic', strength: 0.65,
 };
 
@@ -37,13 +40,18 @@ Do not crop, shift, rotate, zoom, beautify or recompose. Change only the medium.
 Leave the entire background blank white. No border, vignette, text, signature, tools or construction lines.`;
 }
 
+export function diffusionFields(provider: DiffusionProvider) {
+  if (provider === 'custom') return { base: 'customEndpointUrl', model: null } as const;
+  return { base: `${provider}BaseUrl`, model: `${provider}Model` } as const;
+}
+
 function destination(c: DiffusionConfig) {
-  if (c.provider === 'custom') return { base: c.customEndpointUrl.trim(), model: '' };
-  const openai = c.provider === 'openai';
-  const base = (openai ? c.openaiBaseUrl : c.falBaseUrl).trim().replace(/\/+$/, '');
-  const model = openai ? c.openaiModel.trim() || DEFAULT_DIFFUSION_CONFIG.openaiModel
-    : c.falModel.trim().replace(/^\/+/, '') || DEFAULT_DIFFUSION_CONFIG.falModel;
-  return { base, model };
+  const fields = diffusionFields(c.provider);
+  const base = c[fields.base].trim();
+  if (!fields.model) return { base, model: '' };
+  let model = c[fields.model].trim();
+  if (c.provider === 'fal') model = model.replace(/^\/+/, '');
+  return { base: base.replace(/\/+$/, ''), model: model || DEFAULT_DIFFUSION_CONFIG[fields.model] };
 }
 
 export function diffusionCacheKey(c: DiffusionConfig) {
@@ -75,10 +83,10 @@ export function loadDiffusionConfig(): DiffusionConfig {
   const c = { ...DEFAULT_DIFFUSION_CONFIG };
   try {
     const saved = JSON.parse(localStorage.getItem(preferencesKey) ?? '{}');
-    if (['openai', 'fal', 'custom'].includes(saved.provider)) c.provider = saved.provider;
+    if (['openai', 'fal', 'gemini', 'custom'].includes(saved.provider)) c.provider = saved.provider;
     if (typeof saved.stylePreset === 'string' && Object.hasOwn(styles, saved.stylePreset)) c.stylePreset = saved.stylePreset;
     if (Number.isFinite(saved.strength)) c.strength = Math.min(0.95, Math.max(0.35, saved.strength));
-    for (const k of ['openaiModel', 'falModel', 'openaiBaseUrl', 'falBaseUrl', 'customEndpointUrl'] as const) {
+    for (const k of ['openaiModel', 'falModel', 'geminiModel', 'openaiBaseUrl', 'falBaseUrl', 'geminiBaseUrl', 'customEndpointUrl'] as const) {
       if (typeof saved[k] === 'string') c[k] = saved[k];
     }
   } catch { /* La navegación privada puede impedir leer preferencias. */ }
@@ -96,7 +104,7 @@ export function loadCredential(c: DiffusionConfig) {
 }
 
 export function saveDiffusionConfig(c: DiffusionConfig): boolean {
-  const { provider, openaiModel, falModel, stylePreset, strength } = c;
+  const { provider, openaiModel, falModel, geminiModel, stylePreset, strength } = c;
   const key = provider === 'custom' ? c.customToken : c.apiKey;
   const base = destination(c).base;
   try {
@@ -106,8 +114,9 @@ export function saveDiffusionConfig(c: DiffusionConfig): boolean {
       localStorage.removeItem(secretKey(provider));
     }
     localStorage.setItem(preferencesKey, JSON.stringify({
-      provider, openaiModel, falModel, stylePreset, strength,
+      provider, openaiModel, falModel, geminiModel, stylePreset, strength,
       openaiBaseUrl: persistableUrl(c.openaiBaseUrl), falBaseUrl: persistableUrl(c.falBaseUrl),
+      geminiBaseUrl: persistableUrl(c.geminiBaseUrl),
       customEndpointUrl: persistableUrl(c.customEndpointUrl),
     }));
     return !(c.rememberKey && key && !persistableUrl(base));
@@ -120,8 +129,41 @@ function checkResponse(r: Response) {
   if (!r.ok) throw new Error(`El proveedor devolvió HTTP ${r.status}. Comprueba el modelo y la dirección.`);
 }
 
+function base64Image(value: string, mimeType = 'image/png'): Blob {
+  try {
+    const prefix = /^data:(image\/[\w.+-]+);base64,/i.exec(value);
+    const bytes = atob(value.slice(prefix?.[0].length ?? 0));
+    const data = new Uint8Array(bytes.length);
+    for (let i = 0; i < bytes.length; i++) data[i] = bytes.charCodeAt(i);
+    return new Blob([data], { type: prefix?.[1] ?? mimeType });
+  } catch { throw new Error('La respuesta del proveedor no contiene una imagen válida.'); }
+}
+
+async function geminiImage(response: Response): Promise<Blob> {
+  const json = await response.json().catch(e => {
+    if (e instanceof SyntaxError) throw new Error('Gemini devolvió una respuesta JSON inválida.');
+    throw e;
+  });
+  const candidate = json?.candidates?.[0];
+  const parts = candidate?.content?.parts;
+  let text = '';
+  if (Array.isArray(parts)) {
+    for (const part of parts) {
+      const inline = part?.inlineData ?? part?.inline_data;
+      const mime = inline?.mimeType ?? inline?.mime_type ?? 'image/png';
+      if (typeof inline?.data === 'string' && inline.data.trim() && typeof mime === 'string' && mime.startsWith('image/')) {
+        return base64Image(inline.data, mime);
+      }
+      if (!text && typeof part?.text === 'string') text = part.text.trim().slice(0, 180);
+    }
+  }
+  const block = json?.promptFeedback?.blockReason;
+  if (block) throw new Error(`Gemini bloqueó la solicitud (${block}). No se recibió ninguna imagen.`);
+  const reason = candidate?.finishReason;
+  throw new Error(`Gemini no devolvió ninguna imagen${reason ? ` (${reason})` : ''}.${text ? ` «${text}»` : ''}`);
+}
+
 async function responseImage(response: Response, signal: AbortSignal): Promise<Blob> {
-  checkResponse(response);
   if (response.headers.get('content-type')?.startsWith('image/')) return response.blob();
   const raw = (await response.text()).trim();
   const invalid = new Error('La respuesta del proveedor no contiene una imagen válida.');
@@ -139,13 +181,7 @@ async function responseImage(response: Response, signal: AbortSignal): Promise<B
     checkResponse(image);
     return image.blob();
   }
-  try {
-    const prefix = /^data:(image\/[\w.+-]+);base64,/i.exec(value);
-    const bytes = atob(value.slice(prefix?.[0].length ?? 0));
-    const data = new Uint8Array(bytes.length);
-    for (let i = 0; i < bytes.length; i++) data[i] = bytes.charCodeAt(i);
-    return new Blob([data], { type: prefix?.[1] ?? 'image/png' });
-  } catch { throw invalid; }
+  return base64Image(value);
 }
 
 function pngBlob(photo: HTMLCanvasElement): Promise<Blob> {
@@ -183,6 +219,17 @@ async function postImage(photo: HTMLCanvasElement, c: DiffusionConfig, signal: A
     const body = { prompt, image_url: image, guidance_scale: 3.5 + (c.strength - 0.65) * 3, num_images: 1, output_format: 'png' };
     return fetch(base + '/' + model, { ...opts, headers, body: JSON.stringify(body) });
   }
+  if (c.provider === 'gemini') {
+    headers.set('x-goog-api-key', key);
+    const body = {
+      contents: [{ parts: [
+        { text: prompt },
+        { inline_data: { mime_type: 'image/png', data: image.split(',')[1] } },
+      ] }],
+      generationConfig: { responseModalities: ['IMAGE', 'TEXT'] },
+    };
+    return fetch(`${base}/models/${encodeURIComponent(model)}:generateContent`, { ...opts, headers, body: JSON.stringify(body) });
+  }
   if (c.customToken?.trim()) headers.set('Authorization', 'Bearer ' + c.customToken.trim());
   const body = { imageBase64: image.split(',')[1], width, height, prompt, strength: c.strength, style: c.stylePreset };
   return fetch(url, { ...opts, headers, body: JSON.stringify(body) });
@@ -196,6 +243,11 @@ export async function requestDiffusion(photo: HTMLCanvasElement, c: DiffusionCon
   try {
     if (cancel.aborted) throw new Error('Generación cancelada.');
     const response = await postImage(photo, c, controller.signal);
+    if (c.provider === 'gemini' && response.status === 400) {
+      throw new Error('Gemini rechazó la solicitud (HTTP 400). Comprueba la clave API y que el modelo admita imágenes.');
+    }
+    checkResponse(response);
+    if (c.provider === 'gemini') return await geminiImage(response);
     return await responseImage(response, controller.signal);
   } catch (e) {
     if (cancel.aborted) throw new Error('Generación cancelada.');

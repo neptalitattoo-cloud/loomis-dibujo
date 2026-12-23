@@ -1,4 +1,4 @@
-import type { DiffusionProvider, DiffusionStylePreset } from './diffusion';
+import { diffusionFields, type DiffusionProvider, type DiffusionStylePreset } from './diffusion';
 import type { useDiffusion } from './useDiffusion';
 
 interface PanelProps {
@@ -9,9 +9,8 @@ interface PanelProps {
 export function DiffusionPanel({ diffusion, disabled }: PanelProps) {
   const { config: c, update, message, storageFailed, running, plate, generate, cancel } = diffusion;
   const custom = c.provider === 'custom';
-  const openai = c.provider === 'openai';
+  const { base, model } = diffusionFields(c.provider);
   const secret = custom ? c.customToken : c.apiKey;
-  const url = custom ? c.customEndpointUrl : openai ? c.openaiBaseUrl : c.falBaseUrl;
   return (
     <div className="diffusion">
       <p className="tip">Solo al generar se envía la foto recortada al proveedor elegido. Puede consumir créditos.
@@ -22,18 +21,23 @@ export function DiffusionPanel({ diffusion, disabled }: PanelProps) {
             onChange={e => update({ provider: e.target.value as DiffusionProvider })}>
             <option value="openai">OpenAI</option>
             <option value="fal">fal.ai</option>
+            <option value="gemini">Google Gemini (API gratis)</option>
             <option value="custom">Endpoint propio / Local</option>
           </select>
         </label>
-        {!custom && <label>Modelo
-          <input data-testid="diffusion-model" value={openai ? c.openaiModel : c.falModel} spellCheck={false}
-            onChange={e => update(openai ? { openaiModel: e.target.value } : { falModel: e.target.value })} />
+        {c.provider === 'gemini' && <p className="hint">
+          Crea una clave API gratis en{' '}
+          <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">aistudio.google.com</a>.
+          El modelo predeterminado requiere facturación para generar imágenes.
+        </p>}
+        {model && <label>Modelo
+          <input data-testid="diffusion-model" value={c[model]} spellCheck={false}
+            onChange={e => update({ [model]: e.target.value })} />
         </label>}
         <label>{custom ? 'URL del endpoint' : 'URL base'}
-          <input type="url" data-testid="diffusion-url" value={url} spellCheck={false} autoCapitalize="none"
+          <input type="url" data-testid="diffusion-url" value={c[base]} spellCheck={false} autoCapitalize="none"
             placeholder={custom ? 'https://macbook-air.tailf92b82.ts.net:8787/sketch' : 'https://…'}
-            onChange={e => update(custom ? { customEndpointUrl: e.target.value } :
-              openai ? { openaiBaseUrl: e.target.value } : { falBaseUrl: e.target.value })} />
+            onChange={e => update({ [base]: e.target.value })} />
         </label>
         <label>{custom ? 'Token (opcional)' : 'Clave API'}
           <input type="password" autoComplete="off" data-testid="diffusion-key" value={secret}

@@ -207,7 +207,7 @@ async function openDiffusion(browser, viewport, touch = false) {
 
   // Bloquear todo destino externo no previsto, incluso si cambia una URL por error.
   const cors = {
-    'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization, content-type',
+    'access-control-allow-origin': '*', 'access-control-allow-headers': 'authorization, content-type, x-goog-api-key',
     'access-control-allow-methods': 'POST, GET, OPTIONS',
   };
   await page.route('**/*', async route => {
@@ -289,6 +289,78 @@ async function openDiffusion(browser, viewport, touch = false) {
   };
 }
 
+async function verifyDiffusionSteps(page, byId) {
+  const steps = new Set();
+  for (const s of [6, 7, 8, 9]) {
+    await byId('thumb-' + s).click();
+    const st = await getCanvasStats(page);
+    assert.ok(st.ink > 500 && st.nonEmpty === st.total);
+    assert.deepEqual([st.width, st.height], [1120, 1400]);
+    steps.add(await getCanvasDataUrl(page));
+    if (s === 7) {
+      const levels = await byId('main-canvas').evaluate(c => {
+        const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+        const values = new Set();
+        for (let i = 0; i < d.length; i += 4) values.add(d[i]);
+        return values.size;
+      });
+      assert.equal(levels, 3);
+    }
+  }
+  assert.equal(steps.size, 4);
+}
+
+async function testGemini(browser) {
+  const { page, byId, posts, png, mock, finish } = await openDiffusion(browser, { width: 1280, height: 840 });
+  const provider = byId('diffusion-provider');
+  const model = byId('diffusion-model');
+  const url = byId('diffusion-url');
+  const key = byId('diffusion-key');
+  const base = 'https://generativelanguage.googleapis.com/v1beta';
+  await provider.selectOption({ label: 'Google Gemini (API gratis)' });
+  assert.equal(await provider.inputValue(), 'gemini');
+  await page.getByText(/Crea una clave API gratis/).waitFor();
+  const link = page.getByRole('link', { name: 'aistudio.google.com' });
+  assert.equal(await link.getAttribute('href'), 'https://aistudio.google.com/apikey');
+  assert.equal(await link.getAttribute('target'), '_blank');
+  assert.equal(await link.getAttribute('rel'), 'noreferrer');
+  assert.equal(await model.inputValue(), 'gemini-2.5-flash-image');
+  assert.equal(await url.inputValue(), base);
+  await key.fill('gemini-prueba');
+  await page.getByLabel('Recordar clave en este dispositivo').check();
+  await provider.selectOption('fal');
+  assert.equal(await key.inputValue(), '');
+  assert.equal(await link.count(), 0);
+  await provider.selectOption('gemini');
+  assert.equal(await key.inputValue(), 'gemini-prueba');
+  assert.equal(posts.length, 0);
+  mock(() => ({ json: { candidates: [{ content: { parts: [
+    { text: 'Retrato' }, { inlineData: { mimeType: 'image/png', data: png } },
+  ] } }] } }));
+  await byId('diffusion-generate').click();
+  await byId('diffusion-ready').waitFor();
+  assert.equal(posts[0].url(), base + '/models/gemini-2.5-flash-image:generateContent');
+  assert.equal(posts[0].headers()['x-goog-api-key'], 'gemini-prueba');
+  assert.match(posts[0].postDataJSON().contents[0].parts[1].inline_data.data, /^iVBOR/);
+  await verifyDiffusionSteps(page, byId);
+  await page.click('#tab-panel-exportar');
+  const [file] = await Promise.all([page.waitForEvent('download'), byId('export-diffusion-zip').click()]);
+  const rec = await verifyZipRecomposition(page, await file.path());
+  assert.equal(rec.maxDiff, 0);
+  await page.click('#tab-panel-paso');
+  await model.fill('gemini-2.0-flash-exp-image-generation');
+  assert.equal(await byId('diffusion-generate').isEnabled(), true);
+  await model.fill('gemini-2.5-flash-image');
+  await byId('diffusion-ready').waitFor();
+  await url.fill('https://proxy.test/v1beta');
+  assert.equal(await key.inputValue(), '');
+  assert.equal(await page.evaluate(() => localStorage.getItem('loomis.diffusion.key.gemini')), null);
+  assert.equal(await byId('diffusion-generate').isEnabled(), true);
+  assert.equal(posts.length, 1);
+  await finish();
+  console.log('✓ Difusión: Google Gemini, clave por destino, pasos 6–9 y ZIP de Procreate con maxDiff=0');
+}
+
 async function testDiffusion(browser) {
   const { page, byId, posts, downloads, png, mock, checkBlocked, finish } =
     await openDiffusion(browser, { width: 1280, height: 840 });
@@ -345,24 +417,7 @@ async function testDiffusion(browser) {
   assert.equal(form.get('input_fidelity'), 'high');
   assert.equal(form.get('size'), '1024x1536');
   assert.match(form.get('prompt'), /#FFFFFF/);
-  const steps = new Set();
-  for (const s of [6, 7, 8, 9]) {
-    await byId('thumb-' + s).click();
-    const st = await getCanvasStats(page);
-    assert.ok(st.ink > 500 && st.nonEmpty === st.total);
-    assert.deepEqual([st.width, st.height], [1120, 1400]);
-    steps.add(await getCanvasDataUrl(page));
-    if (s === 7) {
-      const levels = await byId('main-canvas').evaluate(c => {
-        const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
-        const values = new Set();
-        for (let i = 0; i < d.length; i += 4) values.add(d[i]);
-        return values.size;
-      });
-      assert.equal(levels, 3);
-    }
-  }
-  assert.equal(steps.size, 4);
+  await verifyDiffusionSteps(page, byId);
   const original = await getCanvasDataUrl(page);
   await byId('tour-loomis').click();
   await byId('tour-difusion').click();
@@ -888,6 +943,7 @@ async function run() {
     console.log('✓ Viewport móvil (390×844, hasTouch) OK');
 
     await testDiffusion(browser);
+    await testGemini(browser);
     await testDiffusionTouch(browser, 390, 844);
 
     // M12 / M-R7: WebKit iPad (1024×768, hasTouch: true) incluyendo exportación ZIP y recomposición píxel a píxel

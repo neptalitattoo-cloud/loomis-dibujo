@@ -2,7 +2,9 @@
 
 La app detecta la cara en tu dispositivo y te guía en nueve pasos. **Construcción Loomis** y **Retrato guiado** procesan la foto localmente y funcionan sin conexión una vez descargados sus modelos. Puedes exportar capas PNG para Procreate.
 
-**Difusión IA** reutiliza la construcción y la silueta de Multiclass. Solo al pulsar «Generar con difusión IA» envía la foto recortada a OpenAI, fal.ai o un [servidor propio](docs/SERVIDOR_LOCAL_DIFUSION.md). El proveedor puede cobrar por la generación. Los pasos 6–9, el lápiz y el ZIP se calculan localmente a partir de la lámina recibida. Las claves quedan en memoria salvo que actives el guardado local sin cifrar.
+**Difusión IA** reutiliza la construcción y la silueta de Multiclass. Solo al pulsar «Generar con difusión IA» envía la foto recortada a OpenAI, fal.ai, Google Gemini o un [servidor propio](docs/SERVIDOR_LOCAL_DIFUSION.md). El proveedor puede cobrar por la generación. Los pasos 6–9, el lápiz y el ZIP se calculan localmente a partir de la lámina recibida. Las claves quedan en memoria salvo que actives el guardado local sin cifrar.
+
+Para Gemini, puedes crear una clave gratis en [Google AI Studio](https://aistudio.google.com/apikey). El modelo predeterminado, `gemini-2.5-flash-image`, [requiere facturación](https://aistudio.google.com/docs/pricing#gemini-2.5-flash-image). Puedes cambiar el modelo y la URL base en el panel antes de introducir la clave.
 
 **Usar la app:** [https://neptalitattoo-cloud.github.io/loomis-dibujo/](https://neptalitattoo-cloud.github.io/loomis-dibujo/)
 

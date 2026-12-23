@@ -35,6 +35,21 @@ test('Preferencias y claves separadas por proveedor, consentimiento, cuota y bor
   assert.equal(loadCredential(config).key, 'secret');
   assert.equal(loadCredential({ ...config, provider: 'fal' }).key, '');
   assert.equal(loadCredential({ ...config, openaiBaseUrl: 'https://otro.test' }).key, '');
+  const gemini = {
+    ...config, provider: 'gemini', apiKey: 'solo-gemini', rememberKey: true,
+    geminiModel: 'otro-modelo', geminiBaseUrl: 'https://proxy.test/v1beta',
+  };
+  assert.ok(saveDiffusionConfig(gemini));
+  const saved = loadDiffusionConfig();
+  assert.equal(saved.provider, 'gemini');
+  assert.equal(saved.geminiModel, gemini.geminiModel);
+  assert.equal(saved.geminiBaseUrl, gemini.geminiBaseUrl);
+  assert.ok(!values.get('loomis.diffusion.preferences').includes(gemini.apiKey));
+  assert.deepEqual(loadCredential(saved), { key: gemini.apiKey, remember: true });
+  assert.equal(loadCredential({ ...saved, geminiBaseUrl: config.geminiBaseUrl }).key, '');
+  assert.ok(saveDiffusionConfig({ ...gemini, apiKey: '', rememberKey: false }));
+  assert.ok(!values.has('loomis.diffusion.key.gemini'));
+  assert.equal(loadCredential(config).key, 'secret');
   assert.ok(saveDiffusionConfig({ ...config, apiKey: '' }));
   assert.equal(loadCredential(config).key, '');
   localStorage.setItem = () => { throw new Error('cuota'); };
@@ -49,6 +64,12 @@ test('Clave de caché sensible al destino, modelo, estilo y fuerza, independient
     assert.notEqual(diffusionCacheKey({ ...config, ...patch }), key);
   }
   assert.equal(diffusionCacheKey({ ...config, apiKey: '', openaiBaseUrl: config.openaiBaseUrl + '//' }), key);
+  const gemini = { ...config, provider: 'gemini' };
+  const geminiKey = diffusionCacheKey(gemini);
+  assert.notEqual(geminiKey, key);
+  assert.notEqual(diffusionCacheKey({ ...gemini, geminiBaseUrl: 'https://proxy.test' }), geminiKey);
+  assert.notEqual(diffusionCacheKey({ ...gemini, geminiModel: 'otro' }), geminiKey);
+  assert.equal(diffusionCacheKey({ ...gemini, apiKey: '', geminiBaseUrl: gemini.geminiBaseUrl + '/' }), geminiKey);
 });
 
 test('OpenAI usa PNG multipart, encuadre vertical, cuadrado y apaisado', async t => {
@@ -86,6 +107,63 @@ test('fal.ai y endpoint propio envían contratos JSON distintos, token opcional'
   assert.ok(!anonymous.headers.has('authorization'));
 });
 
+test('Gemini envía generateContent sin clave en la URL y acepta inlineData e inline_data', async t => {
+  let part = { inlineData: { mimeType: 'image/png', data: base64 } };
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({
+    candidates: [{ content: { parts: [{ text: 'Aquí está el retrato.' }, part] } }],
+  }));
+  const result = await send({ provider: 'gemini' });
+  assert.equal(result.type, 'image/png');
+  assert.deepEqual(await result.arrayBuffer(), await blob.arrayBuffer());
+  const [url, { method, headers, body }] = fetch.mock.calls[0].arguments;
+  assert.equal(url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent');
+  assert.equal(new URL(url).search, '');
+  assert.equal(method, 'POST');
+  assert.equal(headers.get('x-goog-api-key'), config.apiKey);
+  assert.equal(headers.get('Content-Type'), 'application/json');
+  assert.ok(!headers.has('Authorization'));
+  const json = JSON.parse(body);
+  const prompt = json.contents[0].parts[0].text;
+  assert.match(prompt, /pencil portrait/);
+  assert.deepEqual(json, {
+    contents: [{ parts: [{ text: prompt }, { inline_data: { mime_type: 'image/png', data: base64 } }] }],
+    generationConfig: { responseModalities: ['IMAGE', 'TEXT'] },
+  });
+
+  part = { inline_data: { mime_type: 'image/jpeg', data: '/9j/2Q==' } };
+  const jpeg = await send({ provider: 'gemini', geminiBaseUrl: 'https://proxy.test/v1///', geminiModel: 'otro/modelo ?' });
+  assert.equal(fetch.mock.calls[1].arguments[0], 'https://proxy.test/v1/models/otro%2Fmodelo%20%3F:generateContent');
+  assert.equal(jpeg.type, 'image/jpeg');
+  assert.deepEqual(Buffer.from(await jpeg.arrayBuffer()), Buffer.from([255, 216, 255, 217]));
+});
+
+test('Gemini explica bloqueos, motivos de finalización y respuestas sin imagen', async t => {
+  let reply;
+  t.mock.method(globalThis, 'fetch', async () => Response.json(reply));
+  const gemini = { provider: 'gemini' };
+  reply = { promptFeedback: { blockReason: 'SAFETY' } };
+  await assert.rejects(send(gemini), /Gemini.*bloqueó.*SAFETY/);
+  reply = { candidates: [{ finishReason: 'IMAGE_SAFETY' }] };
+  await assert.rejects(send(gemini), /Gemini.*ninguna imagen.*IMAGE_SAFETY/);
+  reply = { candidates: [{ finishReason: 'STOP', content: { parts: [{ text: 'No puedo editar la foto. ' + 'x'.repeat(500) }] } }] };
+  await assert.rejects(send(gemini), e => /Gemini.*STOP.*No puedo editar la foto/.test(e.message) && e.message.length < 250);
+  reply = { candidates: [{ content: { parts: [{ inlineData: { data: '***' } }] } }] };
+  await assert.rejects(send(gemini), /imagen válida/);
+});
+
+test('Gemini rechaza claves en la URL y explica errores HTTP y de red', async t => {
+  const gemini = { provider: 'gemini' };
+  const fetch = t.mock.method(globalThis, 'fetch', () => { throw new TypeError('network'); });
+  await assert.rejects(send({ ...gemini, geminiBaseUrl: 'https://proxy.test/?key=secret' }), /parámetros/);
+  await assert.rejects(send({ ...gemini, apiKey: '' }), /clave API/);
+  assert.equal(fetch.mock.callCount(), 0);
+  await assert.rejects(send(gemini), /red o CORS/);
+  for (const [status, message] of [[400, /solicitud/], [401, /Clave/], [403, /permiso/], [429, /cuota/]]) {
+    fetch.mock.mockImplementation(async () => new Response('secret', { status }));
+    await assert.rejects(send(gemini), e => message.test(e.message) && e.message.includes(`HTTP ${status}`) && !e.message.includes('secret'));
+  }
+});
+
 test('Respuestas por URL, base64, data URI y binario. Descargas sin clave', async t => {
   const url = 'https://cdn.test/result';
   let response;
@@ -120,21 +198,23 @@ test('Cancelación y tiempo de espera de 90 segundos también al descargar la im
     assert.equal(ms, 90_000);
     timer = callback;
   });
-  t.mock.method(globalThis, 'fetch', (_url, { method, signal }) => method === 'POST'
+  t.mock.method(globalThis, 'fetch', (url, { method, signal }) => method === 'POST' && !String(url).endsWith(':generateContent')
     ? Response.json({ url: 'https://cdn.test/result' })
     : new Promise((_, reject) => {
       signal.throwIfAborted();
       signal.addEventListener('abort', () => reject(signal.reason));
     }));
-  const c = new AbortController();
-  const first = send({}, c.signal);
-  await new Promise(resolve => setImmediate(resolve));
-  c.abort();
-  await assert.rejects(first, /cancelada/);
-  const second = send({});
-  await new Promise(resolve => setImmediate(resolve));
-  timer();
-  await assert.rejects(second, /90 s/);
+  for (const provider of ['openai', 'gemini']) {
+    const c = new AbortController();
+    const first = send({ provider }, c.signal);
+    await new Promise(resolve => setImmediate(resolve));
+    c.abort();
+    await assert.rejects(first, /cancelada/);
+    const second = send({ provider });
+    await new Promise(resolve => setImmediate(resolve));
+    timer();
+    await assert.rejects(second, /90 s/);
+  }
 });
 
 function pixels(width, height) {
